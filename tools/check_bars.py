@@ -27,7 +27,7 @@ near = lambda a, b, n=40: all(abs(p - q) <= n for p, q in zip(a, b))
 RED, BLUE = (254, 0, 0), (0, 0, 254)
 def mid(): w, h = size(); return w / s / 2, (h / s + 8) / 2
 v.shot("b-view"); ok("bars leave the picture whole", near(px(mid()[0] - 60, mid()[1]), RED) and near(px(mid()[0] + 60, mid()[1]), BLUE))
-click(118, 24); ok("rotate button", "600 × 900" in v.title(), v.title()); [v.key(0x52, .1) for _ in range(3)]
+click(162, 24); ok("rotate button", "600 × 900" in v.title(), v.title()); [v.key(0x52, .1) for _ in range(3)]
 z = lambda: int(v.title().split(" %")[0].split()[-1]); z0 = z(); click(-74, -20); ok("zoom in button", z() > z0, z0, z()); click(-238, -20); click(-280 + 0, -20, .05) if False else None
 p = at(-204, -20); down(p); move(at(-130, -20)); a = z(); move(at(-110, -20)); b = z(); up(at(-110, -20)); ok("zoom slider", b > a > z0, z0, a, b)
 click(-366, -20); ok("back to fit", z() == z0, z()); 

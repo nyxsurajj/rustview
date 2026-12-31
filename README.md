@@ -35,6 +35,13 @@ Videos (MP4, MOV, MKV, WebM, AVI, WMV and others) are played by Windows itself, 
 The ✦ button removes the background of a picture or enlarges it two or four times. Both run on this computer, in the machine learning engine that is a part of Windows. The model for backgrounds (170 MB) is fetched once, after asking.
 Not there yet: SVG, PSD.
 
+## Installing
+
+`bash tools/make_installer.sh` makes `dist/rustview-app-win-Setup.exe` (for this user, no administrator needed), and a portable .zip. Installed, the program is in the start menu, in "Open with" and among the programs Settings offers as default apps; removing it leaves nothing behind.
+
+`bash tools/make_installer.sh https://github.com/<name>/<repository>/releases/latest/download` makes a program that also updates itself: put all files of `dist/` into each release there. It looks once a day, checks what it fetched against the published hash, and puts it in place when the window is closed. Without an address nothing is ever looked for.
+The installer is not signed: Windows warns about it until it is signed with a certificate (`--signTemplate` of Velopack).
+
 ## Development
 
 NASM has to be in the path (`winget install NASM.NASM`): the AVIF decoder is partly assembly.

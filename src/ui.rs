@@ -1,7 +1,7 @@
 //! The window: keys, mouse, menu, full screen, slide show.
 use crate::{
     APP_NAME, ai, album, anim, bars::{self, Act, Id, Input, Item, R}, decode, early::Early, edit::{self, Edit}, gpu::{self, Align, Painter, Picture, Scene, Surface},
-    loader, thumbs, tools, trace, video::{self, Player}, view::{self, View}, wide,
+    loader, setup, thumbs, tools, trace, video::{self, Player}, view::{self, View}, wide,
 };
 use std::{
     cell::RefCell, ffi::OsString, os::windows::ffi::OsStringExt, path::{Path, PathBuf},
@@ -13,7 +13,7 @@ use windows::{
         Graphics::{Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute}, Gdi::*},
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree}, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
-            Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState}, Registry::*,
+            Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState},
         },
         UI::{HiDpi::{GetDpiForSystem, GetDpiForWindow}, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -158,6 +158,13 @@ fn work<T: Send + 'static>(hwnd: HWND, job: impl FnOnce() -> T + Send + 'static,
 
 fn redraw(hwnd: HWND) { unsafe { let _ = InvalidateRect(Some(hwnd), None, false); } }
 
+/// The same, from any thread.
+pub(crate) fn say(hwnd: isize, words: String) {
+    let f: Later = Box::new(move |hwnd| toast(hwnd, words));
+    let ptr = Box::into_raw(Box::new(f));
+    if unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_RUN, WPARAM(0), LPARAM(ptr as isize)) }.is_err() { drop(unsafe { Box::from_raw(ptr) }) }
+}
+
 /// A few words over the picture, for a moment.
 fn toast(hwnd: HWND, s: impl Into<String>) {
     APP.with_borrow_mut(|a| a.toast = s.into());
@@ -166,11 +173,7 @@ fn toast(hwnd: HWND, s: impl Into<String>) {
 }
 
 pub fn run(arg: Option<PathBuf>) {
-    match arg.as_ref().and_then(|a| a.to_str()) {
-        Some("--register") => return register(),
-        Some("--unregister") => return unregister(),
-        _ => {}
-    }
+    if setup::asked(arg.as_ref().and_then(|a| a.to_str())) { return }
     trace::event("main");
     // the picture is on its way before there is a window
     loader::start();
@@ -215,6 +218,7 @@ pub fn run(arg: Option<PathBuf>) {
         trace::event("window");
         // starting the graphics driver holds up the window: it comes after the first picture, or soon in any case
         if folder || moving || APP.with_borrow(|a| a.files.is_empty()) { start_graphics(hwnd) } else { SetTimer(Some(hwnd), TIMER_GRAPHICS, 250, None); }
+        setup::look_for_updates(hwnd.0 as isize);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&m);
@@ -1512,7 +1516,7 @@ fn dib(i: &decode::Img, turns: u8) -> Vec<u8> {
 }
 
 fn place_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(APP_NAME).join("window.txt"))
+    Some(crate::data_dir()?.join("window.txt"))
 }
 
 fn saved_place() -> Option<WINDOWPLACEMENT> {
@@ -1533,31 +1537,6 @@ fn save_place(hwnd: HWND) {
     let r = p.rcNormalPosition;
     let _ = file.parent().map(std::fs::create_dir_all);
     let _ = std::fs::write(file, format!("{} {} {} {} {}", r.left, r.top, r.right, r.bottom, i32::from(p.showCmd == SW_SHOWMAXIMIZED.0 as u32)));
-}
-
-fn registry_key() -> String {
-    format!("Software\\Classes\\Applications\\{APP_NAME}.exe")
-}
-
-/// Adds the program to "Open with" for this user. It does not become the default.
-fn register() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let set = |key: &str, name: &str, value: &str| unsafe {
-        let v = wide(value);
-        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(wide(key).as_ptr()), PCWSTR(wide(name).as_ptr()), REG_SZ.0, Some(v.as_ptr().cast()), v.len() as u32 * 2);
-    };
-    let key = registry_key();
-    set(&key, "FriendlyAppName", APP_NAME);
-    set(&format!("{key}\\shell\\open\\command"), "", &format!("\"{}\" \"%1\"", exe.display()));
-    for e in album::EXTS.iter().chain(video::EXTS) { set(&format!("{key}\\SupportedTypes"), &format!(".{e}"), "") }
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
-}
-
-fn unregister() {
-    unsafe {
-        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(registry_key()).as_ptr()));
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
-    }
 }
 
 fn xy(lp: LPARAM) -> (i32, i32) {
@@ -1795,6 +1774,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 stop_slides(hwnd);
                 drop(APP.with_borrow_mut(|a| a.video.take()));
                 save_place(hwnd);
+                setup::finish();
                 PostQuitMessage(0);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),

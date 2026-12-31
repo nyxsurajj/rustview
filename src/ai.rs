@@ -1,32 +1,28 @@
 //! Two things a trained model does better than arithmetic: taking away the background of a picture, and enlarging it. Both run on this
 //! computer, in the engine that is a part of Windows (Windows ML, which is ONNX Runtime and DirectML). No picture leaves it.
-use crate::{APP_NAME, color, decode::Img, edit::{self, Edit}, wide};
+use crate::{color, data_dir, decode::Img, edit::{self, Edit}, net::{self, Said}};
 use rayon::prelude::*;
-use std::{ffi::c_void, io::Write, path::PathBuf, sync::{Mutex, atomic::AtomicU32}};
+use std::{path::PathBuf, sync::{Mutex, atomic::AtomicU32}};
 use windows::{
     AI::MachineLearning::*,
     Storage::Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference},
-    Win32::{Networking::WinHttp::*, Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash}},
     core::*,
 };
 
 /// Goes up when the picture is left: work for the one before is given up.
 pub static JOB: AtomicU32 = AtomicU32::new(0);
 
-type Said<'a> = &'a (dyn Fn(u32) -> bool + Sync); // told the percentage; false: nobody waits any more
-
 /// Real-ESRGAN's realesr-general-x4v3, made by tools/make_upscaler.py.
 static LARGER: &[u8] = include_bytes!("../assets/models/upscale-x4.onnx");
 
 /// IS-Net for general use, from the releases of rembg. Too large to be a part of the program.
 const MODEL: &str = "isnet-general-use.onnx";
-const HOST: &str = "github.com";
-const PATH: &str = "/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx";
+const MODEL_AT: &str = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx";
 const SIZE: u64 = 178_648_008;
 const SHA256: &str = "60920e99c45464f2ba57bee2ad08c919a52bbf852739e96947fbb4358c0d964a";
 
 fn model_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(APP_NAME).join("models").join(MODEL))
+    Some(data_dir()?.join("models").join(MODEL))
 }
 
 /// The model for backgrounds is on this computer.
@@ -147,72 +143,14 @@ pub fn enlarge(i: &Img, turns: u8, by: usize, said: Said) -> std::result::Result
 }
 const MOST: u64 = 150_000_000;
 
-struct Handle(*mut c_void);
-impl Drop for Handle { fn drop(&mut self) { if !self.0.is_null() { let _ = unsafe { WinHttpCloseHandle(self.0) }; } } }
-impl Handle {
-    fn new(h: *mut c_void) -> Result<Handle> { if h.is_null() { Err(Error::from_thread()) } else { Ok(Handle(h)) } }
-}
-
 /// Fetches the model for backgrounds, once. It is used only when it is, bit for bit, the one this program was made for.
 pub fn download(said: Said) -> std::result::Result<(), String> {
-    let file = model_file().ok_or("There is no folder for the model.")?;
-    let part = file.with_extension("part");
-    let r = fetch(&part, said).and_then(|()| {
-        let b = std::fs::read(&part).map_err(|e| e.to_string())?;
-        if hash(&b) != SHA256 { return Err("What was downloaded is not the expected file.".into()) }
-        std::fs::rename(&part, &file).map_err(|e| e.to_string())
-    });
-    if r.is_err() { let _ = std::fs::remove_file(&part); }
-    r
-}
-
-fn hash(b: &[u8]) -> String {
-    let mut h = [0u8; 32];
-    let _ = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut h) };
-    h.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn fetch(to: &std::path::Path, said: Said) -> std::result::Result<(), String> {
-    let run = || -> Result<Option<u32>> {
-        unsafe {
-            let s = Handle::new(WinHttpOpen(PCWSTR(wide(APP_NAME).as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-            let c = Handle::new(WinHttpConnect(s.0, PCWSTR(wide(HOST).as_ptr()), INTERNET_DEFAULT_HTTPS_PORT, 0))?;
-            let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), PCWSTR(wide(PATH).as_ptr()), None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
-            WinHttpSendRequest(r.0, None, None, 0, 0, 0)?;
-            WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
-            let (mut status, mut n) = (0u32, 4u32);
-            WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some((&raw mut status).cast()), &mut n, std::ptr::null_mut())?;
-            if status != 200 { return Ok(Some(status)) }
-            if let Some(d) = to.parent() { std::fs::create_dir_all(d)? }
-            let mut f = std::fs::File::create(to)?;
-            let (mut b, mut done) = (vec![0u8; 1 << 18], 0u64);
-            loop {
-                let mut n = 0;
-                WinHttpReadData(r.0, b.as_mut_ptr().cast(), b.len() as u32, &mut n)?;
-                if n == 0 { return Ok(None) }
-                f.write_all(&b[..n as usize])?;
-                done += n as u64;
-                if done > SIZE { return Ok(None) } // not the file that was meant: the check that follows says so
-                if !said((done * 100 / SIZE) as u32) { return Ok(Some(0)) }
-            }
-        }
-    };
-    match run() {
-        Ok(None) => Ok(()),
-        Ok(Some(0)) => Err(String::new()),
-        Ok(Some(n)) => Err(format!("{HOST} answered with {n}.")),
-        Err(e) => Err(format!("{HOST} cannot be reached: {}", e.message())),
-    }
+    net::fetch_file(MODEL_AT, &model_file().ok_or("There is no folder for the model.")?, SIZE, SHA256, said)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hashes_are_those_of_sha_256() {
-        assert_eq!(hash(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    }
 
     #[test]
     fn enlarging_keeps_the_picture_in_place() {
