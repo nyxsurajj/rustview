@@ -65,8 +65,10 @@ pub fn whole(path: &Path, most: u64) -> Result<Img> {
             Ok(Img { orientation: p.orientation, ..jpeg(&p.jpeg, most)? })
         });
     }
-    let mut start = [0u8; 2];
-    let is_jpeg = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start)).is_ok() && start == [0xFF, 0xD8];
+    let mut start = [0u8; 4];
+    let _ = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start));
+    let is_jpeg = start[..2] == [0xFF, 0xD8];
+    if &start == b"\x89PNG" && let Some(img) = png(&std::fs::read(path)?, most) { return Ok(img) }
     if is_jpeg { return jpeg(&std::fs::read(path)?, most) }
     wic_file(path, most).or_else(|e| {
         // Windows refuses icons whose PNG has no alpha: the PNG alone is fine
@@ -105,6 +107,32 @@ pub fn jpeg(b: &[u8], most: u64) -> Result<Img> {
         return Ok(img);
     }
     wic_bytes(b, most)
+}
+
+/// The usual PNGs (8-bit colour, with or without alpha) with zune-png, measured at a third of the time Windows takes.
+/// None for the others and for damaged files: Windows' decoder knows them all.
+pub fn png(b: &[u8], most: u64) -> Option<Img> {
+    let head = b.get(16..29)?;
+    let size = |i: usize| u32::from_be_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+    let (w, h, alpha) = (size(0), size(4), head[9] == 6);
+    if w == 0 || h == 0 || w as u64 * h as u64 > most || head[8] != 8 || !matches!(head[9], 2 | 6) || head[12] != 0 { return None }
+    // what comes before the pixels: one clear colour, an animation and a turned picture are left to Windows
+    let mut at = 8;
+    loop {
+        let len = u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
+        match b.get(at + 4..at + 8)? { b"IDAT" => break, b"tRNS" | b"acTL" | b"eXIf" => return None, _ => at = at.checked_add(len)?.checked_add(12)? }
+    }
+    let options = DecoderOptions::new_fast().png_set_add_alpha_channel(true).set_max_width(w as usize).set_max_height(h as usize);
+    let mut d = zune_png::PngDecoder::new_with_options(ZCursor::new(b), options);
+    let mut bgra = d.decode_raw().ok()?;
+    if bgra.len() != w as usize * h as usize * 4 { return None }
+    let icc = d.info().and_then(|i| i.icc_profile.clone());
+    let part = (h as usize).div_ceil(6) * w as usize * 4;
+    let each = |bgra: &mut [u8], f: fn(&mut [u8])| std::thread::scope(|s| for p in bgra.chunks_mut(part) { s.spawn(move || f(p)); });
+    each(&mut bgra, |p| for c in p.as_chunks_mut::<4>().0 { c.swap(0, 2) });
+    if let Some(icc) = icc { color::to_srgb(&mut bgra, &icc); }
+    if alpha { each(&mut bgra, color::premultiply) }
+    Some(Img { w, h, bgra, orientation: 1 })
 }
 
 pub fn zune(b: &[u8], orientation: u8) -> Option<Img> {

@@ -10,6 +10,15 @@ fn main() {
         // a Display P3 profile for the checks
         return std::fs::write(&a[1], moxcms::ColorProfile::new_display_p3().encode().unwrap()).unwrap();
     }
+    if a.first().map(String::as_str) == Some("--same") {
+        // our PNG decoder against Windows', pixel by pixel
+        for p in &a[1..] {
+            let (x, y) = (decode::png(&std::fs::read(p).unwrap(), decode::MAX_PIXELS), decode::wic_file(p.as_ref(), decode::MAX_PIXELS).unwrap());
+            let most = x.map(|x| { assert_eq!((x.w, x.h), (y.w, y.h)); x.bgra.iter().zip(&y.bgra).map(|(a, b)| a.abs_diff(*b)).max().unwrap() });
+            println!("{p}: {}", most.map_or("left to Windows".into(), |m| format!("largest difference {m}")));
+        }
+        return;
+    }
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
     for p in a.iter().map(PathBuf::from) {
         let t = Instant::now();

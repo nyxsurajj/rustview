@@ -60,7 +60,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-Libraries linked in: `zune-jpeg` and `zune-core` (MIT OR Apache-2.0 OR Zlib), the `windows` crates (MIT OR Apache-2.0).
+Libraries linked in: `zune-jpeg`, `zune-png` and `zune-core` (MIT OR Apache-2.0 OR Zlib), the `windows` crates (MIT OR Apache-2.0).
 
 Colour conversion: `moxcms` and `pxfm`, used under their BSD-3-Clause option:
 
