@@ -8,6 +8,7 @@ pub mod early;
 pub mod edit;
 pub mod gpu;
 pub mod loader;
+pub mod modern;
 pub mod preview;
 pub mod thumbs;
 pub mod tools;

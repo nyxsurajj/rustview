@@ -27,7 +27,7 @@ v = V(d + "\\o1.jpg"); scale = u.GetDpiForWindow(v.h) / 96; names = sorted(os.li
 for k, name in enumerate(names):
     if k: v.key(N, .22)
     i = v.grab(); s = v.title(); v.shot(name)
-    if name[0] in "opq" and " × " not in s: time.sleep(1); v.shot(name); s = v.title(); print("  slow:", s); bad += [] if " × " in s or name == "q1.avif" else [("not opened", name)]
+    if name[0] in "opq" and " × " not in s: time.sleep(1); v.shot(name); s = v.title(); print("  slow:", s); bad += [] if " × " in s else [("not opened", name)]
     if not s.startswith(name): bad.append(("title", name, s))
     if name[0] == "r":
         c = i.getpixel((i.width // 2, i.height // 2)); want = (239, 136, 52) if name == "r4.jpg" else (255, 128, 0)

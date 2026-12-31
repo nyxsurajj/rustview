@@ -39,17 +39,32 @@ fn worker() {
             continue;
         };
         drop(g);
-        let t = small(&p).and_then(|i| Picture::upload(&i, None).ok()).map(Arc::new);
+        let t = std::panic::catch_unwind(|| small(&p)).ok().flatten().and_then(|i| Picture::upload(&i, None).ok()).map(Arc::new);
         g = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_mut() { s.done.insert(p, t); }
         loader::tell();
     }
 }
 
+/// From Windows; for what it has no small picture of, our own; at last the icon of its kind.
 fn small(path: &Path) -> Option<Img> {
+    shell(path, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY).or_else(|| ours(path)).or_else(|| shell(path, SIIGBF_BIGGERSIZEOK))
+}
+
+fn ours(path: &Path) -> Option<Img> {
+    let i = decode::whole(path, 64_000_000).ok()?;
+    let e = crate::edit::Edit::default();
+    let (_, (w, h)) = crate::view::upright(i.orientation, i.w as f64, i.h as f64);
+    // the short side fills the square
+    let z = (160.0 / w.min(h)).min(1.0);
+    let b = crate::early::boxed(&i, ((w * z).ceil() as u32, (h * z).ceil() as u32));
+    Some(crate::edit::render(&b, &e))
+}
+
+fn shell(path: &Path, how: SIIGBF) -> Option<Img> {
     unsafe {
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None).ok()?;
-        let b = f.GetImage(SIZE { cx: 160, cy: 160 }, SIIGBF_BIGGERSIZEOK).ok()?;
+        let b = f.GetImage(SIZE { cx: 160, cy: 160 }, how).ok()?;
         let mut m = BITMAP::default();
         GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some((&raw mut m).cast()));
         let (w, h) = (m.bmWidth, m.bmHeight.abs());

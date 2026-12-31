@@ -7,6 +7,10 @@ description = "A fast, native image viewer for Windows"
 publish = false
 
 [dependencies]
+avif-decode = { version = "3", default-features = false }
+imgref = "1.12"
+jxl = { version = "0.8", default-features = false, features = ["sse42", "avx"] } # its avx512 only makes the program larger
+rayon = "1"
 zune-jpeg = "0.5"
 zune-core = "0.5"
 windows-numerics = "0.3"
@@ -32,7 +36,7 @@ zune-png = "0.5"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind" # a decoder that gives up on a broken file must not take the window with it
 strip = true
 
 # for trying things out: nearly as fast to run, much faster to build

@@ -207,6 +207,11 @@ fn in_cloud(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & OFFLINE_OR_RECALL != 0)
 }
 
+/// A decoder that panics over a broken file costs only that file.
+fn guarded(path: &Path, most: u64) -> windows::core::Result<decode::Img> {
+    std::panic::catch_unwind(|| decode::whole(path, most)).unwrap_or_else(|_| Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "The file is damaged.")))
+}
+
 fn worker() {
     decode::com_init();
     let mut g = lock();
@@ -224,7 +229,7 @@ fn worker() {
             Job::Whole(path, asked) => {
                 let was = stamp(&path);
                 let r = if !asked && in_cloud(&path) { Err(E_OUTOFMEMORY.into()) } else {
-                    decode::whole(&path, if asked { decode::MAX_PIXELS } else { AHEAD_PIXELS }).and_then(|i| {
+                    guarded(&path, if asked { decode::MAX_PIXELS } else { AHEAD_PIXELS }).and_then(|i| {
                         if asked { trace::event("decoded"); show_small(&path, &i, era) }
                         Picture::upload(&i, None)
                     })

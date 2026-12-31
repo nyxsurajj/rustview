@@ -1,6 +1,6 @@
 //! Any picture Windows has a codec for, and JPEGs with zune-jpeg, as premultiplied BGRA in stored order (turning is the GPU's work).
 //! The WIC part is derived from WinRust's photoview (MIT OR Apache-2.0).
-use crate::{color, preview};
+use crate::{color, modern, preview};
 use std::path::Path;
 use windows::{
     Win32::{Foundation::{E_FAIL, E_OUTOFMEMORY, GENERIC_READ}, Graphics::Imaging::*, System::Com::{StructuredStorage::PROPVARIANT, *}},
@@ -65,11 +65,16 @@ pub fn whole(path: &Path, most: u64) -> Result<Img> {
             Ok(Img { orientation: p.orientation, ..jpeg(&p.jpeg, most)? })
         });
     }
-    let mut start = [0u8; 4];
-    let _ = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start));
+    let mut start = [0u8; 32];
+    let _ = std::fs::File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut start));
     let is_jpeg = start[..2] == [0xFF, 0xD8];
-    if &start == b"\x89PNG" && let Some(img) = png(&std::fs::read(path)?, most) { return Ok(img) }
+    if start.starts_with(b"\x89PNG") && let Some(img) = png(&std::fs::read(path)?, most) { return Ok(img) }
     if is_jpeg { return jpeg(&std::fs::read(path)?, most) }
+    if let Some(k) = modern::kind(&start) {
+        let b = std::fs::read(path)?;
+        // what these do not know (an AVIF made of tiles) Windows may, when it has the codec
+        if let Some(img) = if k == modern::Kind::Avif { modern::avif(&b, most) } else { modern::jxl(&b, most) } { return Ok(img) }
+    }
     wic_file(path, most).or_else(|e| {
         // Windows refuses icons whose PNG has no alpha: the PNG alone is fine
         let b = if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("ico")) { std::fs::read(path)? } else { return Err(e) };

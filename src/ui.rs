@@ -307,7 +307,7 @@ fn arrived(hwnd: HWND) {
                 // a preview is better than nothing, but only the message says what is wrong
                 (a.pic, a.shown) = (None, Some(path.clone()));
                 a.note = format!("Cannot open this picture: {}", e.trim());
-                let codec = |e: &str| ["avif", "heic", "heif", "webp"].contains(&e);
+                let codec = |e: &str| ["heic", "heif", "webp"].contains(&e);
                 if crate::preview::is_raw(&path) || path.extension().and_then(|e| e.to_str()).is_some_and(|e| codec(&e.to_lowercase())) {
                     a.note += "\nThis format needs a free codec from the Microsoft Store.";
                 }

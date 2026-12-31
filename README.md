@@ -19,14 +19,17 @@ A fast, native image viewer for Windows 10 and 11. (Working name: it is set in `
 | Ctrl+C / Del | copy / move to the Recycle Bin |
 | Esc | leave editing or full screen, close |
 
-JPEG, PNG, GIF, BMP, TIFF, ICO, JPEG XR and DDS work on every Windows. WebP, HEIC, AVIF and undeveloped RAW need the codec from the Microsoft Store; RAW files with an embedded full-size JPEG need none.
+JPEG, PNG, AVIF, JPEG XL, GIF, BMP, TIFF, ICO, JPEG XR and DDS work on every Windows. WebP, HEIC, AVIF made of tiles and undeveloped RAW need the codec from the Microsoft Store; RAW files with an embedded full-size JPEG need none.
 Colour profiles in files are converted to sRGB (the profile of the monitor is not used).
-Not there yet: SVG, PSD, JPEG XL.
+Not there yet: SVG, PSD.
 
 ## Development
 
+NASM has to be in the path (`winget install NASM.NASM`): the AVIF decoder is partly assembly.
+
     cargo test
     cargo build --release                 (--profile quick builds faster)
+    target/release/examples/fuzz.exe 40 <scratch folder> <pictures...>     damaged files must not end the program
     python tools/make_images.py bench-images
     bash tools/bench.sh 5 <other viewer.exe> bench-images/12mp/12mp.jpg
     cd tools && python check_bars.py ../target/release/rustview.exe <folder for screenshots>
