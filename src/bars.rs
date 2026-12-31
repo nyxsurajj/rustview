@@ -6,11 +6,16 @@ pub enum Act {
     Edit, Print, Share, Info, Text, Strip, More, OpenWith, ZoomMenu, FitOrActual,
     // while editing
     SetLock, Resize,
+    // for a video
+    Play, Mute, Loop,
     Crop, FlipH, FlipV, Reset, Cancel, Save,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Id { Do(Act), Zoom, Adjust(usize), Thumb(usize) }
+pub enum Id { Do(Act), Zoom, Adjust(usize), Thumb(usize), Clock, Seek, Volume }
+impl Id {
+    pub fn is_slider(self) -> bool { matches!(self, Id::Zoom | Id::Adjust(_) | Id::Seek | Id::Volume) }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct R { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
@@ -23,10 +28,19 @@ impl R {
 pub struct Item { pub id: Id, pub r: R, pub icon: Option<char>, pub label: &'static str, pub tip: &'static str }
 
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Input { pub win: (f64, f64), pub scale: f64, pub hidden: bool, pub edit: bool, pub strip: bool, pub info: bool, pub idx: usize, pub count: usize, pub full: bool }
+pub struct Input { pub win: (f64, f64), pub scale: f64, pub hidden: bool, pub edit: bool, pub strip: bool, pub info: bool, pub idx: usize, pub count: usize, pub full: bool,
+    /// A video is shown; and, while the bars are hidden, its own bar is wanted for a moment.
+    pub video: bool, pub float: bool,
+}
 
 /// The arrow of a list. Icons are Phosphor's (assets/fonts, made by tools/make_icons_font.py).
 pub const CARET: char = '\u{e136}';
+
+pub const PLAY: char = '\u{e3d0}';
+pub const PAUSE: char = '\u{e39e}';
+pub const REPLAY: char = '\u{e038}';
+pub const SOUND: char = '\u{e44a}';
+pub const SILENT: char = '\u{e45c}';
 
 /// The window is never narrower inside: the buttons need it.
 pub const LEAST: f64 = 490.0;
@@ -39,7 +53,7 @@ const THUMB: f64 = 68.0;
 impl Input {
     pub fn top(&self) -> R { if self.hidden { R::default() } else { R::new(0.0, 0.0, self.win.0, TOP * self.scale) } }
     pub fn bottom(&self) -> R {
-        if self.hidden || self.edit { return R::new(0.0, self.win.1, 0.0, 0.0) }
+        if (self.hidden && !(self.video && self.float)) || self.edit { return R::new(0.0, self.win.1, 0.0, 0.0) }
         R::new(0.0, self.win.1 - BOTTOM * self.scale, self.win.0, BOTTOM * self.scale)
     }
     pub fn strip(&self) -> R {
@@ -54,13 +68,17 @@ impl Input {
     }
     /// What is left for the picture.
     pub fn area(&self) -> R {
+        if self.hidden { return R::new(0.0, 0.0, self.win.0, self.win.1) }
         let t = self.top().h;
         R::new(0.0, t, self.side().x.max(1.0), (self.strip().y - t).max(1.0))
     }
 
     pub fn items(&self) -> Vec<Item> {
         let mut v = Vec::new();
-        if self.hidden { return v }
+        if self.hidden {
+            if self.video && self.float { self.video_items(&mut v) }
+            return v;
+        }
         let s = self.scale;
         let (w, wide) = (self.win.0, self.win.0 / s);
         let mut put = |act, x: f64, y: f64, wd: f64, icon, label, tip| v.push(Item { id: Id::Do(act), r: R::new(x, y, wd * s, 36.0 * s), icon, label, tip });
@@ -83,10 +101,11 @@ impl Input {
             return v;
         }
         let named = wide > 480.0;
-        put(Act::Edit, x, ty, if named { 78.0 } else { 40.0 }, Some('\u{e3b4}'), if named { "Edit" } else { "" }, "Edit (E)");
-        x += if named { 92.0 } else { 44.0 } * s;
+        if !self.video { put(Act::Edit, x, ty, if named { 78.0 } else { 40.0 }, Some('\u{e3b4}'), if named { "Edit" } else { "" }, "Edit (E)");
+        x += if named { 92.0 } else { 44.0 } * s; }
         for (act, icon, tip) in [(Act::Right, '\u{e036}', "Rotate (R)"), (Act::Delete, '\u{e4a6}', "Move to the Recycle Bin (Del)"), (Act::Print, '\u{e3dc}', "Print (Ctrl+P)"),
             (Act::Share, '\u{ed52}', "Share"), (Act::More, '\u{e1fe}', "More")] {
+            if self.video && act == Act::Print { continue }
             put(act, x, ty, 40.0, Some(icon), "", tip);
             x += 44.0 * s;
         }
@@ -94,6 +113,7 @@ impl Input {
         put(Act::OpenWith, w - (ow + 6.0) * s, ty, ow, Some(if named { '\u{e136}' } else { '\u{e5da}' }), if named { "Open with" } else { "" }, "Open with another program");
 
         let by = self.bottom().y + 2.0 * s;
+        if !self.video {
         put(Act::Strip, 6.0 * s, by, 40.0, Some('\u{e836}'), "", "Show the folder's pictures (F)");
         put(Act::Slides, 50.0 * s, by, 40.0, Some('\u{ed32}'), "", "Slide show (F5)");
         if wide > 560.0 {
@@ -109,6 +129,7 @@ impl Input {
         put(Act::ZoomMenu, w - (left + 124.0) * s, by, 80.0, None, "", "Zoom");
         put(Act::FitOrActual, w - (left + 168.0) * s, by, 40.0, Some('\u{e626}'), "", "Fit to window / actual size");
         if slider { v.push(Item { id: Id::Zoom, r: R::new(w - 212.0 * s, by, 112.0 * s, 36.0 * s), icon: None, label: "", tip: "" }) }
+        } else { self.video_items(&mut v) }
         let strip = self.strip();
         if strip.h > 0.0 && self.count > 0 {
             let step = (THUMB + 6.0) * s;
@@ -121,10 +142,36 @@ impl Input {
         v
     }
 
+    /// Under a video: from the left and from the right, and what is between them is the way through it.
+    fn video_items(&self, v: &mut Vec<Item>) {
+        let s = self.scale;
+        let (y, roomy) = (self.bottom().y + 2.0 * s, self.win.0 / s > 680.0);
+        let mut put = |id, x: f64, w: f64, icon, tip| v.push(Item { id, r: R::new(x, y, w, 36.0 * s), icon, label: "", tip });
+        let (b, step) = (40.0 * s, 44.0 * s);
+        let mut x = 6.0 * s;
+        if !self.hidden {
+            put(Id::Do(Act::Strip), x, b, Some('\u{e836}'), "Show the folder's pictures (F)");
+            x += step;
+            if roomy { put(Id::Do(Act::Slides), x, b, Some('\u{ed32}'), "Slide show (F5)"); x += step }
+        }
+        put(Id::Do(Act::Play), x, b, Some(PLAY), "Play or pause (Space)");
+        x += step;
+        put(Id::Clock, x, 108.0 * s, None, "");
+        x += 112.0 * s;
+        let mut r = self.win.0 - 46.0 * s;
+        put(Id::Do(Act::FullScreen), r, b, Some(if self.full { '\u{e09a}' } else { '\u{e0a2}' }), "Full screen (F11)");
+        r -= step;
+        put(Id::Do(Act::Loop), r, b, Some('\u{e3f6}'), "Repeat");
+        if roomy { r -= 100.0 * s; put(Id::Volume, r, 96.0 * s, None, "") }
+        r -= step;
+        put(Id::Do(Act::Mute), r, b, Some(SOUND), "Mute (M)");
+        put(Id::Seek, x, r - x - 8.0 * s, None, "");
+    }
+
     /// Where the details of the file are written in the bottom bar, when there is room.
     pub fn details(&self) -> Option<R> {
         let b = self.bottom();
-        (b.h > 0.0 && self.win.0 / self.scale > 860.0).then(|| R::new(104.0 * self.scale, b.y, self.win.0 / 2.0 - 160.0 * self.scale, b.h))
+        (b.h > 0.0 && !self.video && self.win.0 / self.scale > 860.0).then(|| R::new(104.0 * self.scale, b.y, self.win.0 / 2.0 - 160.0 * self.scale, b.h))
     }
 }
 
@@ -198,9 +245,10 @@ mod tests {
     fn buttons_never_overlap_or_leave_the_window() {
         for scale in [1.0, 1.5, 2.25] {
             for w in [LEAST as i32, 500, 540, 580, 700, 870, 1280, 3840] {
-                for edit in [false, true] {
-                    let i = Input { win: (w as f64 * scale, 600.0 * scale), scale, edit, info: true, strip: true, idx: 3, count: 9, ..Default::default() };
+                for (edit, video, hidden) in [(false, false, false), (true, false, false), (false, true, false), (false, true, true)] {
+                    let i = Input { win: (w as f64 * scale, 600.0 * scale), scale, edit, video, hidden, float: true, info: true, strip: true, idx: 3, count: 9, ..Default::default() };
                     let v: Vec<_> = i.items().into_iter().filter(|i| !matches!(i.id, Id::Thumb(_))).collect();
+                    assert!(v.iter().all(|i| i.r.w > 30.0 * scale), "too narrow at {w}");
                     for (n, a) in v.iter().enumerate() {
                         assert!(a.r.x >= 0.0 && a.r.x + a.r.w <= i.win.0 + 0.01 && a.r.y + a.r.h <= i.win.1, "{:?} at {w}", a.id);
                         for b in &v[n + 1..] {

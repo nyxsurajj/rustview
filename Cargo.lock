@@ -506,6 +506,7 @@ dependencies = [
  "rayon",
  "windows",
  "windows-collections",
+ "windows-core",
  "windows-numerics",
  "zune-core",
  "zune-jpeg",

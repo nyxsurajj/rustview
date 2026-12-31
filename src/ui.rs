@@ -1,7 +1,7 @@
 //! The window: keys, mouse, menu, full screen, slide show.
 use crate::{
     APP_NAME, album, anim, bars::{self, Act, Id, Input, Item, R}, decode, early::Early, edit::{self, Edit}, gpu::{self, Align, Painter, Picture, Scene, Surface},
-    loader, thumbs, tools, trace, view::{self, View}, wide,
+    loader, thumbs, tools, trace, video::{self, Player}, view::{self, View}, wide,
 };
 use std::{
     cell::RefCell, ffi::OsString, os::windows::ffi::OsStringExt, path::{Path, PathBuf},
@@ -28,6 +28,10 @@ const TIMER_SLIDE: usize = 1;
 const TIMER_GRAPHICS: usize = 2;
 const TIMER_TOAST: usize = 3;
 const TIMER_TIP: usize = 4;
+const TIMER_IDLE: usize = 5;
+const TIMER_FRAME: usize = 6;
+const TIMER_OPENING: usize = 7;
+const TIMER_FIRST: usize = 8;
 const SLIDE_MS: u32 = 5000;
 
 #[derive(Default)]
@@ -61,6 +65,15 @@ struct App {
     edit: Option<Edit>,
     lines: Option<Vec<tools::Line>>, // text found in the picture
     toast: String,
+    video: Option<Player>,
+    /// Goes up with every file that is shown: a player that opens too late for its video is told by it.
+    turn: u32,
+    volume: f64,
+    muted: bool,
+    looped: bool,
+    pulled: Option<f64>, // where the slider of the video is held, 0 to 1
+    float: bool,         // in full screen: the video's bar is shown for a moment
+    awake: bool,         // the screen is kept on
     menu: Option<Menu>,
     resize: Option<Resize>,
     hover: Option<Id>,
@@ -104,6 +117,7 @@ impl App {
         Input {
             win: (self.win.0.max(1) as f64, self.win.1.max(1) as f64), scale: if self.scale > 0.0 { self.scale } else { 1.0 }, hidden: self.windowed.is_some() || self.files.is_empty(),
             edit: self.edit.is_some(), strip: self.strip, info: self.info, idx: self.idx, count: self.files.len(), full: self.windowed.is_some(),
+            video: self.path().is_some_and(|p| video::is_video(p)), float: self.float,
         }
     }
     /// The space for the picture.
@@ -158,7 +172,8 @@ pub fn run(arg: Option<PathBuf>) {
     let path = arg.map(|p| std::path::absolute(&p).unwrap_or(p));
     let screen = unsafe { GetSystemMetrics(SM_CXSCREEN).max(GetSystemMetrics(SM_CYSCREEN)) } as u32;
     let folder = path.as_ref().is_some_and(|p| p.is_dir());
-    if let Some(p) = path.as_ref().filter(|_| !folder) { loader::show(p, screen) }
+    let moving = path.as_ref().is_some_and(|p| video::is_video(p));
+    if let Some(p) = path.as_ref().filter(|_| !folder && !moving) { loader::show(p, screen) }
     unsafe {
         let Ok(inst) = GetModuleHandleW(None) else { return };
         let class = wide(APP_NAME);
@@ -171,7 +186,11 @@ pub fn run(arg: Option<PathBuf>) {
         RegisterClassExW(&wc);
         let dpi = GetDpiForSystem() as i32;
         let shown = place_file().and_then(|f| std::fs::read_to_string(f.with_file_name("bars.txt")).ok()).unwrap_or_default();
-        APP.with_borrow_mut(|a| (a.scale, a.strip, a.info) = (dpi as f64 / 96.0, shown.contains("strip"), shown.contains("info")));
+        APP.with_borrow_mut(|a| {
+            (a.scale, a.strip, a.info) = (dpi as f64 / 96.0, shown.contains("strip"), shown.contains("info"));
+            (a.muted, a.looped) = (shown.contains("muted"), shown.contains("loop"));
+            a.volume = shown.split_whitespace().find_map(|w| w.strip_prefix("volume=")?.parse().ok()).unwrap_or(1.0f64).clamp(0.0, 1.0);
+        });
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let (w, h) = ((1280 * dpi / 96).min(sw * 9 / 10), (800 * dpi / 96).min(sh * 9 / 10));
         let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), wc.lpszClassName, wc.lpszClassName, WS_OVERLAPPEDWINDOW, (sw - w) / 2, (sh - h) / 2, w, h, None, None, Some(inst.into()), None) else { return };
@@ -190,7 +209,7 @@ pub fn run(arg: Option<PathBuf>) {
         if let Some(p) = place { let _ = SetWindowPlacement(hwnd, &p); } else { let _ = ShowWindow(hwnd, SW_SHOWNORMAL); }
         trace::event("window");
         // starting the graphics driver holds up the window: it comes after the first picture, or soon in any case
-        if folder || APP.with_borrow(|a| a.files.is_empty()) { start_graphics(hwnd) } else { SetTimer(Some(hwnd), TIMER_GRAPHICS, 250, None); }
+        if folder || moving || APP.with_borrow(|a| a.files.is_empty()) { start_graphics(hwnd) } else { SetTimer(Some(hwnd), TIMER_GRAPHICS, 250, None); }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&m);
@@ -270,12 +289,103 @@ fn load(hwnd: HWND) {
         a.kind = a.path().map(|p| tools::kind_and_size(p)).unwrap_or_default();
         (a.path().cloned(), a.win.0.max(a.win.1).max(1000))
     });
-    if let Some(p) = &path {
-        loader::show(p, screen);
-        arrived(hwnd);
+    let (before, turn) = APP.with_borrow_mut(|a| { a.turn += 1; a.pulled = None; (a.video.take(), a.turn) });
+    if let Some(v) = before { std::thread::spawn(move || drop(v)); } // it takes a moment to stop
+    match &path {
+        Some(p) if video::is_video(p) => { loader::rest(); play(hwnd, p, turn) }
+        Some(p) => { loader::show(p, screen); arrived(hwnd) }
+        None => {}
     }
     title(hwnd);
     unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+fn play(hwnd: HWND, path: &Path, turn: u32) {
+    let (volume, muted, looped) = APP.with_borrow(|a| (a.volume, a.muted, a.looped && !a.slides));
+    let (path, h) = (path.to_path_buf(), hwnd.0 as isize);
+    // the first video of its kind can take seconds: Windows loads the codec
+    unsafe { SetTimer(Some(hwnd), TIMER_OPENING, 900, None); }
+    work(hwnd, move || Player::open(h, turn, &path, volume, muted, looped), move |hwnd, v| {
+        if APP.with_borrow(|a| a.turn != turn) { std::thread::spawn(move || drop(v)); return }
+        match v {
+            Ok(v) => { APP.with_borrow_mut(|a| a.video = Some(v)); played(hwnd, turn, 0) }
+            Err(e) => unplayable(hwnd, e.message()),
+        }
+    });
+}
+
+fn unplayable(hwnd: HWND, why: String) {
+    APP.with_borrow_mut(|a| {
+        (a.pic, a.shown, a.asked) = (None, a.path().cloned(), None);
+        a.note = format!("Cannot play this video. {}", why.trim());
+    });
+    title(hwnd);
+    redraw(hwnd);
+    neighbours();
+}
+
+/// Something happened in the player: `event` says what, 0 only that it is there.
+fn played(hwnd: HWND, turn: u32, event: u32) {
+    use windows::Win32::Media::MediaFoundation::{MF_MEDIA_ENGINE_EVENT_ENDED as ENDED, MF_MEDIA_ENGINE_EVENT_ERROR as ERROR};
+    let Some((shown, error)) = APP.with_borrow(|a| {
+        let v = a.video.as_ref().filter(|v| v.number == turn && a.turn == turn)?;
+        Some((a.shown.as_ref() == a.path() && a.pic.is_some(), (event == ERROR.0 as u32 || v.failed()).then(|| v.error())))
+    }) else { return };
+    if let Some(e) = error {
+        APP.with_borrow_mut(|a| a.video = None);
+        return unplayable(hwnd, e);
+    }
+    if !shown {
+        // the video before, or the picture, stays until the first frame is there
+        let first = APP.with_borrow_mut(|a| {
+            let Some(p) = a.video.as_mut().and_then(|v| v.frame()) else { return false };
+            (a.view, a.turns, a.drag, a.edit, a.lines) = (View::default(), 0, None, None, None);
+            a.note.clear();
+            (a.pic, a.shown, a.early) = (Some(p), a.path().cloned(), None);
+            true
+        });
+        if first {
+            if APP.with_borrow_mut(|a| { let was = a.toast.starts_with("Opening"); if was { a.toast.clear() } was }) { redraw(hwnd) }
+            title(hwnd);
+            facts(hwnd);
+            neighbours();
+        } else {
+            // it comes without a word
+            unsafe { SetTimer(Some(hwnd), TIMER_FIRST, 10, None); }
+        }
+    }
+    if event == ENDED.0 as u32 && APP.with_borrow(|a| a.slides) { return go(hwnd, |i, n| (i + 1) % n) }
+    redraw(hwnd);
+}
+
+/// For the video on screen. Before its first frame is there it takes no orders: held then, it would never appear.
+fn on_video(f: impl FnOnce(&mut Player)) {
+    APP.with_borrow_mut(|a| if a.shown.as_ref() == a.files.get(a.idx) && let Some(v) = &mut a.video { f(v) })
+}
+
+/// What was chosen for the bars and the sound is there again the next time.
+fn remember() {
+    let on = APP.with_borrow(|a| {
+        let word = |on: bool, w: &'static str| if on { w } else { "" };
+        format!("{} {} {} {} volume={:.2}", word(a.strip, "strip"), word(a.info, "info"), word(a.muted, "muted"), word(a.looped, "loop"), a.volume)
+    });
+    if let Some(f) = place_file() { let _ = f.parent().map(std::fs::create_dir_all); let _ = std::fs::write(f.with_file_name("bars.txt"), on); }
+}
+
+/// Louder, quieter, silent.
+fn sound(hwnd: HWND, volume: f64, muted: bool) {
+    APP.with_borrow_mut(|a| {
+        (a.volume, a.muted) = (volume.clamp(0.0, 1.0), muted);
+        if let Some(v) = &a.video { v.sound(a.volume, a.muted) }
+    });
+    redraw(hwnd);
+}
+
+/// The screen stays on while something moves on it.
+fn stay_awake(on: bool) {
+    if APP.with_borrow_mut(|a| std::mem::replace(&mut a.awake, on)) != on {
+        unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS }) };
+    }
 }
 
 /// Takes what the loader has for the current picture.
@@ -336,7 +446,7 @@ fn facts(hwnd: HWND) {
 fn neighbours() {
     let paths = APP.with_borrow(|a| {
         if a.listing || a.shown.as_ref() != a.path() || a.pic.as_ref().is_some_and(|p| p.preview) { return None }
-        Some(around(a.idx, a.files.len(), a.back, a.slides).into_iter().map(|i| a.files[i].clone()).collect())
+        Some(around(a.idx, a.files.len(), a.back, a.slides).into_iter().map(|i| a.files[i].clone()).filter(|p| !video::is_video(p)).collect())
     });
     if let Some(p) = paths { loader::ahead(p) }
 }
@@ -388,7 +498,8 @@ fn title(hwnd: HWND) {
 }
 
 fn paint(hwnd: HWND) {
-    let mut early = false;
+    let begun = Instant::now();
+    let (mut early, mut again) = (false, false);
     let lost = APP.with_borrow_mut(|a| {
         if a.win.0 == 0 || a.win.1 == 0 { return false }
         if a.surface.is_none() || (a.pic.is_none() && a.note.is_empty()) {
@@ -403,6 +514,10 @@ fn paint(hwnd: HWND) {
             if a.surface.is_none() || (a.shown.is_none() && !a.files.is_empty()) { return false }
         }
         a.early = None;
+        if a.shown.as_ref() == a.files.get(a.idx) && let Some(v) = &mut a.video {
+            if let Some(p) = v.frame() { a.pic = Some(p) }
+            again = v.moving();
+        }
         let Some(mut s) = a.surface.take() else { return false };
         let b = a.bars();
         if b.strip().h > 0.0 {
@@ -415,7 +530,6 @@ fn paint(hwnd: HWND) {
             // whole pixels: at 100 % each one of the picture is one of the screen
             (p.clone(), m.then(view::Mat::scale(z, z)).then(view::Mat::shift(at.x, at.y)))
         });
-        let begun = Instant::now();
         let app = &*a;
         let r = s.resize(a.win).and_then(|()| s.draw(Scene {
             pic: place.as_ref().map(|(p, m)| (p, *m)), area: b.area(), colours: a.edit.and_then(|e| edit::matrix(e.adjust)), over: &|p| draw_over(p, app, &b),
@@ -431,9 +545,17 @@ fn paint(hwnd: HWND) {
         r.is_err()
     });
     if early { start_graphics(hwnd) }
+    if APP.with_borrow(|a| a.video.is_some() || a.awake) { stay_awake(again || APP.with_borrow(|a| a.slides)) }
+    if again && !lost {
+        // the next frame is asked for right after this one, and Windows sends timers only when nothing is to be drawn: they get their turn here
+        let mut m = MSG::default();
+        while unsafe { PeekMessageW(&mut m, Some(hwnd), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() { unsafe { DispatchMessageW(&m); } }
+        // showing it waited for the screen; when it did not (the window is covered), this is waited for instead
+        if begun.elapsed().as_millis() < 3 { unsafe { SetTimer(Some(hwnd), TIMER_FRAME, 10, None); } } else { redraw(hwnd) }
+    }
     if lost {
         // the graphics driver was reset or updated: begin again with a new device
-        APP.with_borrow_mut(|a| (a.surface, a.pic, a.shown) = (None, None, None));
+        APP.with_borrow_mut(|a| (a.surface, a.pic, a.shown, a.video) = (None, None, None, None));
         gpu::forget();
         loader::reset();
         thumbs::forget(None);
@@ -469,7 +591,12 @@ fn draw_over(p: &Painter, a: &App, b: &Input) {
         p.frame(r, 8.0 * s, s, 0x30FF_FFFF);
         p.text(&a.toast, r, 14.0 * s, Align::Centre, TEXT);
     }
-    if b.hidden { return menus(p, a, b) }
+    if b.hidden {
+        let r = b.bottom();
+        if r.h > 0.0 { p.fill(r, 0.0, 0xD020_2020) }
+        for i in &b.items() { item(p, a, b, i) }
+        return menus(p, a, b);
+    }
     for r in [b.top(), b.bottom(), b.strip(), b.side()] { p.fill(r, 0.0, BAR) }
     let side = b.side();
     if side.w > 0.0 { p.fill(R::new(side.x, side.y, s, side.h), 0.0, 0x20FF_FFFF) }
@@ -538,7 +665,8 @@ fn menus(p: &Painter, a: &App, b: &Input) {
             } else if let Some((icon, name, key, does)) = bars::ROWS[n - 4] {
                 p.icon(icon, R::new(r.x + 6.0 * s, r.y, 28.0 * s, r.h), 18.0 * s, TEXT);
                 let name = if does == bars::Does::Do(Act::Strip) && a.strip { "Hide filmstrip" } else { name };
-                p.text(name, R::new(r.x + 40.0 * s, r.y, 150.0 * s, r.h), 13.0 * s, Align::Left, TEXT);
+                let fits = !b.video || !matches!(does, bars::Does::Do(what) if for_pictures(what)) && does != bars::Does::SetAs;
+                p.text(name, R::new(r.x + 40.0 * s, r.y, 150.0 * s, r.h), 13.0 * s, Align::Left, if fits { TEXT } else { DIM });
                 p.text(key, R::new(r.x + r.w - 110.0 * s, r.y, 98.0 * s, r.h), 12.0 * s, Align::Right, DIM);
                 if !matches!(does, bars::Does::Do(_)) { p.icon(bars::INTO, R::new(r.x + r.w - 28.0 * s, r.y, 20.0 * s, r.h), 13.0 * s, DIM) }
             }
@@ -631,6 +759,15 @@ fn item(p: &Painter, a: &App, b: &Input, i: &Item) {
             let at = a.size().map_or(0.0, |z| bars::zoom_to_slider(a.view.place(z, a.win()).0, view::fit(z, a.win()), view::MOST_ZOOM));
             return slider(p, i.r, 0.0, at, hot, s);
         }
+        Id::Seek => {
+            let at = a.pulled.unwrap_or_else(|| a.video.as_ref().map_or(0.0, |v| (v.time() / v.length().max(0.001)).clamp(0.0, 1.0)));
+            return slider(p, i.r, 0.0, at, hot, s);
+        }
+        Id::Volume => return slider(p, i.r, 0.0, if a.muted { 0.0 } else { a.volume }, hot, s),
+        Id::Clock => {
+            let (at, all) = a.video.as_ref().map_or((0.0, 0.0), |v| (a.pulled.map_or_else(|| v.time(), |t| t * v.length()), v.length()));
+            return p.text(&format!("{} / {}", video::clock(at), video::clock(all)), i.r, 12.0 * s, Align::Centre, TEXT);
+        }
         Id::Adjust(n) => return slider(p, i.r, 0.5, a.edit.map_or(0.5, |e| e.adjust[n] as f64 / 2.0 + 0.5), hot, s),
         Id::Thumb(n) => {
             match a.files.get(n).and_then(|f| thumbs::get(f)) { Some(t) => p.thumb(&t, i.r), None => p.fill(i.r, 4.0 * s, 0x18FF_FFFF) }
@@ -640,7 +777,7 @@ fn item(p: &Painter, a: &App, b: &Input, i: &Item) {
         Id::Do(act) => act,
     };
     let on = match act {
-        Act::Strip => a.strip, Act::Info => a.info, Act::Text => a.lines.is_some(), Act::Crop => a.edit.is_some_and(|e| e.cropping), _ => false,
+        Act::Strip => a.strip, Act::Loop => a.looped, Act::Info => a.info, Act::Text => a.lines.is_some(), Act::Crop => a.edit.is_some_and(|e| e.cropping), _ => false,
     };
     let back = if act == Act::Save { ACCENT } else if a.pressed == Some(i.id) { 0x30FF_FFFF } else if on { 0x28FF_FFFF } else if hot { 0x1CFF_FFFF } else if !i.label.is_empty() || act == Act::ZoomMenu { 0x0EFF_FFFF } else { 0 };
     if back != 0 { p.fill(i.r, 5.0 * s, back) }
@@ -650,7 +787,12 @@ fn item(p: &Painter, a: &App, b: &Input, i: &Item) {
         p.text(&format!("{:.0}%", z * 100.0), R::new(i.r.x + 6.0 * s, i.r.y, 46.0 * s, i.r.h), 12.0 * s, Align::Centre, TEXT);
         return p.icon(bars::CARET, R::new(i.r.x + i.r.w - 26.0 * s, i.r.y, 20.0 * s, i.r.h), 11.0 * s, DIM);
     }
-    match (i.icon, i.label) {
+    let icon = match act {
+        Act::Play => Some(a.video.as_ref().map_or(bars::PLAY, |v| if v.ended() { bars::REPLAY } else if v.paused() { bars::PLAY } else { bars::PAUSE })),
+        Act::Mute if a.muted || a.volume == 0.0 => Some(bars::SILENT),
+        _ => i.icon,
+    };
+    match (icon, i.label) {
         (Some(c), "") => p.icon(c, i.r, 20.0 * s, TEXT),
         // the arrow of a list is behind its name
         (Some(c), l) if act == Act::OpenWith => {
@@ -722,7 +864,11 @@ fn act(hwnd: HWND, what: Act) {
         return;
     }
     let path = APP.with_borrow(|a| a.path().cloned());
+    if path.as_ref().is_some_and(|p| video::is_video(p)) && for_pictures(what) { return toast(hwnd, "That is for pictures, not for videos") }
     match what {
+        Act::Play => { on_video(|v| v.play_or_pause()); redraw(hwnd) }
+        Act::Mute => { let (v, m) = APP.with_borrow(|a| (a.volume, a.muted)); if m && v == 0.0 { sound(hwnd, 0.5, false) } else { sound(hwnd, v, !m) } remember() }
+        Act::Loop => { APP.with_borrow_mut(|a| { a.looped = !a.looped; if let Some(v) = &a.video { v.again(a.looped && !a.slides) } }); remember(); redraw(hwnd) }
         Act::Close if APP.with_borrow(|a| a.lines.is_some()) => change(&|a| a.lines = None),
         Act::Close if full => full_screen(hwnd),
         Act::Close => unsafe { let _ = DestroyWindow(hwnd); },
@@ -743,8 +889,7 @@ fn act(hwnd: HWND, what: Act) {
         Act::Strip | Act::Info => {
             change(&|a| if what == Act::Strip { a.strip = !a.strip } else { a.info = !a.info });
             facts(hwnd);
-            let on = APP.with_borrow(|a| format!("{} {}", if a.strip { "strip" } else { "" }, if a.info { "info" } else { "" }));
-            if let Some(f) = place_file() { let _ = f.parent().map(std::fs::create_dir_all); let _ = std::fs::write(f.with_file_name("bars.txt"), on); }
+            remember();
         }
         Act::More => more(hwnd),
         Act::OpenWith => open_with(hwnd),
@@ -785,6 +930,31 @@ fn act(hwnd: HWND, what: Act) {
             }
         }
     }
+}
+
+/// What cannot be done with a video.
+fn for_pictures(what: Act) -> bool {
+    matches!(what, Act::Edit | Act::Resize | Act::Text | Act::Print | Act::Background | Act::SetLock)
+}
+
+/// Keys that mean something else while a video is shown.
+enum Play { Do(Act), Seek(f64), Louder(f64), Step(bool) }
+fn video_key(vk: u16, ctrl: bool, other: bool) -> Option<Play> {
+    if other { return None }
+    Some(match VIRTUAL_KEY(vk) {
+        VK_LEFT if ctrl => Play::Seek(-5.0),
+        VK_RIGHT if ctrl => Play::Seek(5.0),
+        _ if ctrl => return None,
+        VK_SPACE | VK_K => Play::Do(Act::Play),
+        VK_M => Play::Do(Act::Mute),
+        VK_J => Play::Seek(-10.0),
+        VK_L => Play::Seek(10.0),
+        VK_UP => Play::Louder(0.1),
+        VK_DOWN => Play::Louder(-0.1),
+        VK_OEM_COMMA => Play::Step(false),
+        VK_OEM_PERIOD => Play::Step(true),
+        _ => return None,
+    })
 }
 
 fn leave_edit(hwnd: HWND) {
@@ -906,7 +1076,7 @@ fn pressed(hwnd: HWND, id: Id) {
     match id {
         Id::Do(what) => act(hwnd, what),
         Id::Thumb(n) => go(hwnd, |_, len| n.min(len - 1)),
-        Id::Zoom | Id::Adjust(_) => {}
+        Id::Zoom | Id::Adjust(_) | Id::Seek | Id::Volume | Id::Clock => {}
     }
 }
 
@@ -916,6 +1086,11 @@ fn slide(hwnd: HWND, id: Id, x: f64) {
         let b = a.bars();
         let Some(r) = b.items().into_iter().find(|i| i.id == id).map(|i| i.r) else { return };
         let t = ((x - r.x - 8.0 * b.scale) / (r.w - 16.0 * b.scale)).clamp(0.0, 1.0);
+        match id {
+            Id::Seek => { a.pulled = Some(t); if let Some(v) = &mut a.video { v.seek(t * v.length(), true) } return }
+            Id::Volume => { (a.volume, a.muted) = (t, false); if let Some(v) = &a.video { v.sound(t, false) } return }
+            _ => {}
+        }
         match (id, a.size(), &mut a.edit) {
             (Id::Adjust(n), _, Some(e)) => { let v = (t * 2.0 - 1.0) as f32; e.adjust[n] = if v.abs() < 0.04 { 0.0 } else { v } }
             (Id::Zoom, Some(s), _) => {
@@ -953,14 +1128,13 @@ fn full_screen(hwnd: HWND) {
 
 fn slides(hwnd: HWND) {
     let (on, full, n) = APP.with_borrow(|a| (a.slides, a.windowed.is_some(), a.files.len()));
+    if !on { APP.with_borrow(|a| if let Some(v) = &a.video { v.again(false) }) } // each once
     if on { return full_screen(hwnd) } // leaving it ends the show
     if n < 2 { return }
     if !full { full_screen(hwnd) }
     APP.with_borrow_mut(|a| a.slides = true);
-    unsafe {
-        SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED); // the screen stays on
-        SetTimer(Some(hwnd), TIMER_SLIDE, SLIDE_MS, None);
-    }
+    stay_awake(true);
+    unsafe { SetTimer(Some(hwnd), TIMER_SLIDE, SLIDE_MS, None); }
     neighbours();
 }
 
@@ -968,8 +1142,8 @@ fn stop_slides(hwnd: HWND) {
     if APP.with_borrow_mut(|a| std::mem::take(&mut a.slides)) {
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_SLIDE);
-            SetThreadExecutionState(ES_CONTINUOUS);
         }
+        stay_awake(false);
     }
 }
 
@@ -1169,6 +1343,10 @@ fn reveal(path: &Path) {
 fn delete(hwnd: HWND) {
     let Some(path) = APP.with_borrow(|a| a.path().cloned()) else { return };
     com();
+    // a video that plays is in use
+    let video = APP.with_borrow_mut(|a| { a.turn += 1; a.video.take() });
+    let was = video.is_some();
+    drop(video);
     let mut from = wide(&path);
     from.push(0);
     let mut op = SHFILEOPSTRUCTW {
@@ -1177,7 +1355,10 @@ fn delete(hwnd: HWND) {
         fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING).0 as u16, ..Default::default()
     };
     let r = unsafe { SHFileOperationW(&mut op) };
-    if r != 0 || op.fAnyOperationsAborted.as_bool() || path.exists() { return }
+    if r != 0 || op.fAnyOperationsAborted.as_bool() || path.exists() {
+        if was { load(hwnd) }
+        return;
+    }
     APP.with_borrow_mut(|a| {
         if let Some(i) = album::index_of(&a.files, &path) {
             a.files.remove(i);
@@ -1282,7 +1463,7 @@ fn register() {
     let key = registry_key();
     set(&key, "FriendlyAppName", APP_NAME);
     set(&format!("{key}\\shell\\open\\command"), "", &format!("\"{}\" \"%1\"", exe.display()));
-    for e in album::EXTS { set(&format!("{key}\\SupportedTypes"), &format!(".{e}"), "") }
+    for e in album::EXTS.iter().chain(video::EXTS) { set(&format!("{key}\\SupportedTypes"), &format!(".{e}"), "") }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 
@@ -1328,6 +1509,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if APP.with_borrow(|a| a.strip) { redraw() } // or a small picture of the strip
             }
             WM_RUN => (*Box::from_raw(lp.0 as *mut Later))(hwnd),
+            video::WM_VIDEO => played(hwnd, wp.0 as u32, lp.0 as u32),
+            WM_TIMER if wp.0 == TIMER_FRAME => {
+                let _ = KillTimer(Some(hwnd), TIMER_FRAME);
+                redraw();
+            }
+            WM_TIMER if wp.0 == TIMER_FIRST => {
+                let _ = KillTimer(Some(hwnd), TIMER_FIRST);
+                played(hwnd, APP.with_borrow(|a| a.turn), 0);
+            }
+            WM_TIMER if wp.0 == TIMER_OPENING => {
+                let _ = KillTimer(Some(hwnd), TIMER_OPENING);
+                if APP.with_borrow(|a| a.shown.as_ref() != a.path() && a.bars().video) { toast(hwnd, "Opening the video…") }
+            }
+            WM_TIMER if wp.0 == TIMER_IDLE => {
+                let _ = KillTimer(Some(hwnd), TIMER_IDLE);
+                // the mouse rests in full screen: nothing but the picture
+                if APP.with_borrow_mut(|a| { let rests = a.windowed.is_some() && a.menu.is_none() && a.pressed.is_none() && !a.hover.is_some_and(|h| h != Id::Clock); if rests { a.float = false } rests }) {
+                    SetCursor(None);
+                    redraw();
+                }
+            }
             WM_TIMER if wp.0 == TIMER_TOAST => {
                 let _ = KillTimer(Some(hwnd), TIMER_TOAST);
                 APP.with_borrow_mut(|a| a.toast.clear());
@@ -1373,10 +1575,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == TIMER_GRAPHICS => start_graphics(hwnd),
             WM_TIMER if wp.0 == TIMER_SLIDE => {
-                if APP.with_borrow(|a| a.drag.is_none() && a.shown.as_ref() == a.path()) { go(hwnd, |i, n| (i + 1) % n) }
+                // a video has its whole time
+                if APP.with_borrow(|a| a.drag.is_none() && a.shown.as_ref() == a.path() && a.video.as_ref().is_none_or(|v| v.paused())) { go(hwnd, |i, n| (i + 1) % n) }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+                if APP.with_borrow(|a| a.video.is_some()) && let Some(k) = video_key(wp.0 as u16, down(VK_CONTROL), down(VK_SHIFT) || down(VK_MENU)) {
+                    match k {
+                        Play::Do(what) => if lp.0 & 1 << 30 == 0 { act(hwnd, what) },
+                        Play::Louder(by) => { let v = APP.with_borrow(|a| if a.muted { 0.0 } else { a.volume }); sound(hwnd, v + by, false); remember(); toast(hwnd, format!("Volume {:.0} %", APP.with_borrow(|a| a.volume) * 100.0)) }
+                        Play::Seek(by) => on_video(|v| v.seek(v.time() + by, false)),
+                        Play::Step(forward) => on_video(|v| v.step(forward)),
+                    }
+                    redraw();
+                    return LRESULT(0);
+                }
                 let Some(what) = key(wp.0 as u16, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU)) else { return DefWindowProcW(hwnd, msg, wp, lp) };
                 if APP.with_borrow(|a| a.slides) { SetTimer(Some(hwnd), TIMER_SLIDE, SLIDE_MS, None); }
                 let repeated = lp.0 & 1 << 30 != 0;
@@ -1405,13 +1618,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if let Some(id) = id {
                     SetCapture(hwnd);
                     APP.with_borrow_mut(|a| (a.pressed, a.tip) = (Some(id), false));
-                    if matches!(id, Id::Zoom | Id::Adjust(_)) { slide(hwnd, id, x) } else { redraw() }
+                    if id.is_slider() { slide(hwnd, id, x) } else { redraw() }
                     return LRESULT(0);
                 }
                 if !on { return LRESULT(0) }
                 // a line of text that was found
                 let line = APP.with_borrow(|a| a.place().and_then(|(_, pic)| a.lines.as_ref()?.iter().find(|l| line_on(pic, l).has(x, y)).map(|l| l.text.clone())));
                 if let Some(t) = line { copy_text(hwnd, &t); return LRESULT(0) }
+                if msg == WM_LBUTTONDBLCLK && APP.with_borrow(|a| a.video.is_some()) { full_screen(hwnd); return LRESULT(0) }
                 if msg == WM_LBUTTONDBLCLK && APP.with_borrow(|a| a.edit.is_none()) {
                     APP.with_borrow_mut(|a| if let Some(s) = a.size() {
                         let (w, o) = (a.win(), a.bars().area());
@@ -1432,7 +1646,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let (x, y) = point();
                 let mut e = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut e);
-                if let Some(id @ (Id::Zoom | Id::Adjust(_))) = APP.with_borrow(|a| a.pressed) { slide(hwnd, id, x); return LRESULT(0) }
+                if APP.with_borrow_mut(|a| { let full = a.windowed.is_some() && a.mouse != (x, y); full && !std::mem::replace(&mut a.float, true) && a.video.is_some() }) { redraw() }
+                if APP.with_borrow(|a| a.windowed.is_some()) { SetTimer(Some(hwnd), TIMER_IDLE, 2500, None); }
+                if let Some(id) = APP.with_borrow(|a| a.pressed).filter(|i| i.is_slider()) { slide(hwnd, id, x); return LRESULT(0) }
                 let (moved, over, cursor) = APP.with_borrow_mut(|a| {
                     let before = std::mem::replace(&mut a.mouse, (x, y));
                     let id = a.under(x, y);
@@ -1462,14 +1678,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_LBUTTONUP => {
                 let (x, y) = point();
+                let mut volume = false;
                 let id = APP.with_borrow_mut(|a| {
                     a.drag = None;
                     if let Some(e) = &mut a.edit { e.grab = 0 }
+                    // let go: exactly there
+                    if let (Some(t), Some(v)) = (a.pulled.take(), &mut a.video) { v.seek(t * v.length(), false) }
                     let p = a.pressed.take();
+                    volume = p == Some(Id::Volume);
                     p.filter(|_| a.under(x, y) == p)
                 });
                 let _ = ReleaseCapture();
                 redraw();
+                if volume { remember() }
                 if let Some(id) = id { pressed(hwnd, id) }
             }
             WM_CAPTURECHANGED => APP.with_borrow_mut(|a| (a.drag, a.pressed) = (None, None)),
@@ -1485,6 +1706,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_DESTROY => {
                 stop_slides(hwnd);
+                drop(APP.with_borrow_mut(|a| a.video.take()));
                 save_place(hwnd);
                 PostQuitMessage(0);
             }

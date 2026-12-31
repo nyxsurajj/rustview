@@ -14,6 +14,7 @@ pub mod thumbs;
 pub mod tools;
 pub mod trace;
 pub mod ui;
+pub mod video;
 pub mod view;
 
 /// The only place the program's name is defined (besides Cargo.toml, which names the exe).

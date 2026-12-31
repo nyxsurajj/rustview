@@ -39,17 +39,23 @@ pub fn forget() {
     *GPU.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// For what makes textures of its own: videos.
+pub fn device() -> Result<ID3D11Device> { gpu().map(|g| g.d3d) }
+
 fn make() -> Result<Gpu> {
     unsafe {
         let mut d3d = None;
         let mut r = Err(E_FAIL.into());
-        for kind in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
-            r = D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        // able to decode videos, without that, without a graphics card
+        for (kind, more) in [(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT), (D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_FLAG(0)), (D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_FLAG(0))] {
+            r = D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | more,
                 Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0]), D3D11_SDK_VERSION, Some(&mut d3d), None, None);
             if r.is_ok() { break }
         }
         r?;
         let d3d: ID3D11Device = d3d.ok_or(Error::from(E_FAIL))?;
+        // the video engine works on it from threads of its own
+        if let Ok(m) = d3d.cast::<ID3D11Multithread>() { let _ = m.SetMultithreadProtected(true); }
         let dxgi: IDXGIDevice1 = d3d.cast()?;
         let _ = dxgi.SetMaximumFrameLatency(1);
         let f: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
@@ -68,6 +74,8 @@ pub struct Picture {
     pub full: (u32, u32),
     pub orientation: u8,
     pub preview: bool,
+    /// Its pixels change: the frames of a video.
+    video: bool,
 }
 // SAFETY: textures are free-threaded as their device is; they are only read after they were made.
 unsafe impl Send for Picture {}
@@ -99,7 +107,19 @@ impl Picture {
                 tiles.push(Tile { tex: tex.ok_or(Error::from(E_FAIL))?, x, y });
             }
         }
-        Ok(Picture { tiles, w: img.w, h: img.h, full: full.unwrap_or((img.w, img.h)), orientation: img.orientation, preview: full.is_some() })
+        Ok(Picture { tiles, w: img.w, h: img.h, full: full.unwrap_or((img.w, img.h)), orientation: img.orientation, preview: full.is_some(), video: false })
+    }
+
+    /// An empty picture for the frames of a video, and the texture they are put in.
+    pub fn moving(w: u32, h: u32, full: (u32, u32)) -> Result<(ID3D11Texture2D, Arc<Picture>)> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32, CPUAccessFlags: 0, MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe { gpu()?.d3d.CreateTexture2D(&desc, None, Some(&mut tex))? };
+        let tex = tex.ok_or(Error::from(E_FAIL))?;
+        Ok((tex.clone(), Arc::new(Picture { tiles: vec![Tile { tex, x: 0, y: 0 }], w, h, full, orientation: 1, preview: false, video: true })))
     }
 }
 
@@ -169,7 +189,8 @@ impl Surface {
             if let Some((p, m)) = scene.pic {
                 let mut shown = self.shown.borrow_mut();
                 if !shown.as_ref().is_some_and(|(s, _)| Arc::ptr_eq(s, p)) {
-                    let bitmaps = p.tiles.iter().map(|t| self.bitmap(&t.tex.cast()?, D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED)).collect::<Result<_>>()?;
+                    let alpha = if p.video { D2D1_ALPHA_MODE_IGNORE } else { D2D1_ALPHA_MODE_PREMULTIPLIED };
+                    let bitmaps = p.tiles.iter().map(|t| self.bitmap(&t.tex.cast()?, D2D1_BITMAP_OPTIONS_NONE, alpha)).collect::<Result<_>>()?;
                     *shown = Some((p.clone(), bitmaps));
                 }
                 self.ctx.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -178,7 +199,7 @@ impl Surface {
                 self.ctx.SetTransform(&Matrix3x2 { M11: m.a as f32, M12: m.b as f32, M21: m.c as f32, M22: m.d as f32, M31: m.e as f32, M32: m.f as f32 });
                 let zoom = (m.a * m.a + m.b * m.b).sqrt();
                 // smooth when shrunk or a little enlarged, plain squares when single pixels are looked at
-                let how = if (zoom - 1.0).abs() < 1e-9 || zoom >= 4.0 { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+                let how = if p.video && (zoom - 1.0).abs() > 1e-9 { D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR } else if (zoom - 1.0).abs() < 1e-9 || zoom >= 4.0 { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
                 for (t, b) in p.tiles.iter().zip(shown.as_ref().map_or(&[][..], |s| &s.1)) {
                     let s = b.GetPixelSize();
                     let (x, y) = (t.x as f32, t.y as f32);

@@ -19,8 +19,19 @@ A fast, native image viewer for Windows 10 and 11. (Working name: it is set in `
 | Ctrl+C / Del | copy / move to the Recycle Bin |
 | Esc | leave editing or full screen, close |
 
+While a video is shown:
+
+| Key | |
+|---|---|
+| Space, K / M | play or pause / mute |
+| J / L ; Ctrl+Left / Right | ten / five seconds back and on |
+| Up / Down | louder / quieter |
+| , / . | one frame back / on |
+| double click | full screen |
+
 JPEG, PNG, AVIF, JPEG XL, GIF, BMP, TIFF, ICO, JPEG XR and DDS work on every Windows. WebP, HEIC, AVIF made of tiles and undeveloped RAW need the codec from the Microsoft Store; RAW files with an embedded full-size JPEG need none.
 Colour profiles in files are converted to sRGB (the profile of the monitor is not used).
+Videos (MP4, MOV, MKV, WebM, AVI, WMV and others) are played by Windows itself, on the graphics card: what it has no codec for (some HEVC and AV1) needs one from the Store.
 Not there yet: SVG, PSD.
 
 ## Development
@@ -33,6 +44,7 @@ NASM has to be in the path (`winget install NASM.NASM`): the AVIF decoder is par
     python tools/make_images.py bench-images
     bash tools/bench.sh 5 <other viewer.exe> bench-images/12mp/12mp.jpg
     cd tools && python check_bars.py ../target/release/rustview.exe <folder for screenshots>
+    bash tools/make_videos.sh <folder> && cd tools && python check_video.py ../target/release/rustview.exe <folder for screenshots> <folder>
     cd tools && python check.py ../target/release/rustview.exe <folder for screenshots>
 
 Code from other projects: see THIRD-PARTY-NOTICES.md.

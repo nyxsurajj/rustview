@@ -1,5 +1,5 @@
 //! What Windows does for us: share, print, other programs, details of the file, text in pictures.
-use crate::{APP_NAME, decode, early, edit::{self, Edit}, preview, wide};
+use crate::{APP_NAME, decode, early, edit::{self, Edit}, video, wide};
 use std::path::{Path, PathBuf};
 use windows::{
     ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager},
@@ -102,6 +102,7 @@ pub fn ask_where(hwnd: HWND, from: &Path, added: &str, same: bool) -> Option<Pat
         let (name, star) = (own.to_uppercase(), format!("*.{own}"));
         let mut kinds = vec![("JPEG", "*.jpg;*.jpeg", "jpg"), ("PNG", "*.png", "png"), ("TIFF", "*.tif;*.tiff", "tif"), ("BMP", "*.bmp", "bmp")];
         if same && !kinds.iter().any(|k| k.1.split(';').any(|e| e == star)) { kinds.insert(0, (&name, &star, &own)) }
+        if video::is_video(from) { kinds.truncate(1) }
         let texts: Vec<_> = kinds.iter().map(|k| (wide(k.0), wide(k.1))).collect();
         let specs: Vec<_> = texts.iter().map(|t| COMDLG_FILTERSPEC { pszName: PCWSTR(t.0.as_ptr()), pszSpec: PCWSTR(t.1.as_ptr()) }).collect();
         d.SetFileTypes(&specs).ok()?;
@@ -124,7 +125,8 @@ pub fn details(path: &Path) -> Vec<(&'static str, String)> {
     const WANTED: &[(&str, PCWSTR)] = &[
         ("Name", w!("System.ItemNameDisplay")), ("Taken", w!("System.Photo.DateTaken")), ("Changed", w!("System.DateModified")), ("Type", w!("System.ItemTypeText")),
         ("Size", w!("System.Size")), ("Dimensions", w!("System.Image.Dimensions")), ("Resolution", w!("System.Image.HorizontalResolution")), ("Bit depth", w!("System.Image.BitDepth")),
-        ("Camera", w!("System.Photo.CameraManufacturer")), ("Model", w!("System.Photo.CameraModel")), ("Lens", w!("System.Photo.LensModel")),
+        ("Length", w!("System.Media.Duration")), ("Frame width", w!("System.Video.FrameWidth")), ("Frame height", w!("System.Video.FrameHeight")), ("Frame rate", w!("System.Video.FrameRate")),
+        ("Bit rate", w!("System.Video.TotalBitrate")), ("Camera", w!("System.Photo.CameraManufacturer")), ("Model", w!("System.Photo.CameraModel")), ("Lens", w!("System.Photo.LensModel")),
         ("Aperture", w!("System.Photo.FNumber")), ("Exposure", w!("System.Photo.ExposureTime")), ("ISO", w!("System.Photo.ISOSpeed")), ("Focal length", w!("System.Photo.FocalLength")),
         ("Flash", w!("System.Photo.Flash")), ("Folder", w!("System.ItemFolderPathDisplay")),
     ];
@@ -190,5 +192,5 @@ pub fn text(path: &Path, turns: u8) -> std::result::Result<Vec<Line>, String> {
 
 /// Can be saved over or beside: everything that can be opened, except animations.
 pub fn editable(path: &Path) -> bool {
-    !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) || preview::is_raw(path)
+    !video::is_video(path) && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
 }

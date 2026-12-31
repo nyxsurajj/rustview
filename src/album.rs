@@ -14,7 +14,7 @@ pub fn pictures(dir: &Path) -> Vec<PathBuf> {
     let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
         .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
         .map(|e| (e.file_name().to_string_lossy().to_lowercase(), e.path()))
-        .filter(|(_, p)| is_picture(p))
+        .filter(|(_, p)| is_picture(p) || crate::video::is_video(p))
         .collect();
     found.sort_by(|a, b| natural(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)));
     found.into_iter().map(|(_, p)| p).collect()

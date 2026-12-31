@@ -24,6 +24,8 @@ class V:
     def rect(s): r = W.RECT(); u.GetClientRect(s.h, ctypes.byref(r)); p = W.POINT(0, 0); u.ClientToScreen(s.h, ctypes.byref(p)); return p.x, p.y, p.x + r.right, p.y + r.bottom
     def grab(s):
         """Only this window, also when others cover it."""
+        if s.p.poll() is not None: raise SystemExit(f"the program has ended with {s.p.poll()}")
+        if u.IsIconic(s.h): print("(the window was minimized by someone: brought back)"); u.ShowWindow(s.h, 4); time.sleep(.5)
         x0, y0, x1, y1 = s.rect(); w, h = x1 - x0, y1 - y0; g = ctypes.windll.gdi32
         for f in (u.GetDC, g.CreateCompatibleDC, g.CreateCompatibleBitmap, g.SelectObject): f.restype = ctypes.c_void_p
         P = ctypes.c_void_p; dc = P(u.GetDC(None)); m = P(g.CreateCompatibleDC(dc)); b = P(g.CreateCompatibleBitmap(dc, w, h)); g.SelectObject(m, b)

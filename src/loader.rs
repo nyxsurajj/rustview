@@ -91,11 +91,19 @@ pub fn show(path: &Path, screen: u32) {
     WORK.notify_all();
 }
 
+/// What is on screen is no picture (a video): only neighbours are wanted.
+pub fn rest() {
+    let mut g = lock();
+    let s = g.get_or_insert_default();
+    (s.current, s.small, s.preview) = (None, None, None);
+    s.wanted.clear();
+}
+
 /// The pictures probably asked for next, most likely first.
 pub fn ahead(paths: Vec<PathBuf>) {
     let mut g = lock();
     let s = g.get_or_insert_default();
-    s.wanted.truncate(1);
+    s.wanted.truncate(s.current.is_some() as usize);
     s.wanted.extend(paths);
     evict(s);
     drop(g);
@@ -164,7 +172,7 @@ fn evict(s: &mut State) {
     // the wanted ones by rank (the current one always), then whatever else fits
     for (i, p) in s.wanted.iter().enumerate() {
         if let Some((_, r)) = s.done.get(p) {
-            if i == 0 || size(r) <= left {
+            if (i == 0 && s.current.as_ref() == Some(p)) || size(r) <= left {
                 left = left.saturating_sub(size(r));
                 keep.insert(p.clone());
             } else {
@@ -187,7 +195,7 @@ enum Job { Small(PathBuf, u32), Whole(PathBuf, bool) }
 
 fn next(s: &mut State) -> Option<Job> {
     let free = |s: &State, p: &PathBuf| !s.busy.contains(p) && !s.done.contains_key(p) && !s.skipped.contains(p);
-    if let Some(p) = s.wanted.first().filter(|p| free(s, p)).cloned() {
+    if let Some(p) = s.wanted.first().filter(|p| s.current.as_ref() == Some(*p) && free(s, p)).cloned() {
         s.busy.insert(p.clone());
         return Some(Job::Whole(p, true));
     }
@@ -195,7 +203,7 @@ fn next(s: &mut State) -> Option<Job> {
         return Some(Job::Small(p, side));
     }
     // a neighbour already decoded counts against the budget only when it is kept: evict() decides
-    let p = s.wanted.iter().skip(1).find(|p| free(s, p)).cloned()?;
+    let p = s.wanted.iter().find(|p| s.current.as_ref() != Some(*p) && free(s, p)).cloned()?;
     s.busy.insert(p.clone());
     Some(Job::Whole(p, false))
 }
@@ -288,6 +296,13 @@ mod tests {
         assert!(matches!(next(&mut s), Some(Job::Whole(p, false)) if p == Path::new("b")));
         s.skipped.insert("c".into());
         assert!(next(&mut s).is_none());
+    }
+
+    #[test]
+    fn beside_a_video_pictures_are_only_neighbours() {
+        let mut s = State { wanted: paths(&["b", "c"]), ..Default::default() };
+        assert!(matches!(next(&mut s), Some(Job::Whole(p, false)) if p == Path::new("b")));
+        assert!(matches!(next(&mut s), Some(Job::Whole(p, false)) if p == Path::new("c")));
     }
 
     #[test]
