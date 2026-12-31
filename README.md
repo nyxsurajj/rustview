@@ -1,9 +1,21 @@
 # rustview
 
-A fast, native image viewer for Windows 10 and 11. (Working name: it is set in `APP_NAME` in `src/lib.rs` and `name` in `Cargo.toml`.)
+A fast viewer for pictures and videos, for Windows 10 and 11. Written in Rust, without a browser or a framework inside.
 
-    rustview.exe <picture or folder>
-    rustview.exe --register      add it to "Open with" for this user (--unregister removes it)
+![rustview showing a picture, with the strip of the folder below](docs/viewer.jpg)
+
+**[Download](https://github.com/SurajYT69/rustview/releases/latest)**: `rustview-app-win-Setup.exe` installs it for you alone, without an administrator, and keeps it up to date. The portable .zip needs no installing.
+The installer is not signed yet, so Windows warns about it: *More info*, *Run anyway*.
+
+- **Fast.** On the PC it was made on, a 12 megapixel photo is on screen a tenth of a second after the program is started. The next picture is loaded before you ask for it.
+- **Opens** JPEG, PNG, GIF, WebP, AVIF, JPEG XL, HEIC, TIFF, BMP, camera RAW, and plays MP4, MOV, MKV, WebM, AVI and WMV.
+- **Edits**: crop, turn, flip, resize, brightness, contrast, saturation, warmth. Always into a new file, unless you choose the old one.
+- **AI on your own computer**: removes backgrounds, enlarges two or four times, reads the text in a picture. No picture leaves it.
+- Slide show, details, printing, sharing, colour profiles, HDR pictures.
+
+![The background of a picture removed](docs/cut-out.jpg)
+
+## Keys
 
 | Key | |
 |---|---|
@@ -29,25 +41,26 @@ While a video is shown:
 | , / . | one frame back / on |
 | double click | full screen |
 
+## What needs what
+
 JPEG, PNG, AVIF, JPEG XL, GIF, BMP, TIFF, ICO, JPEG XR and DDS work on every Windows. WebP, HEIC, AVIF made of tiles and undeveloped RAW need the codec from the Microsoft Store; RAW files with an embedded full-size JPEG need none.
-Colour profiles in files are converted to sRGB (the profile of the monitor is not used).
-Videos (MP4, MOV, MKV, WebM, AVI, WMV and others) are played by Windows itself, on the graphics card: what it has no codec for (some HEVC and AV1) needs one from the Store.
-The ✦ button removes the background of a picture or enlarges it two or four times. Both run on this computer, in the machine learning engine that is a part of Windows. The model for backgrounds (170 MB) is fetched once, after asking.
+Videos are played by Windows itself, on the graphics card: what it has no codec for (some HEVC and AV1) needs one from the Store.
+Colour profiles in files are converted to sRGB; the profile of the monitor is not used.
+The model that removes backgrounds (170 MB) is fetched once, after asking. Apart from that and looking for a new version once a day, the program does not use the network.
 Not there yet: SVG, PSD.
 
-## Installing
-
-`bash tools/make_installer.sh` makes `dist/rustview-app-win-Setup.exe` (for this user, no administrator needed), and a portable .zip. Installed, the program is in the start menu, in "Open with" and among the programs Settings offers as default apps; removing it leaves nothing behind.
-
-`bash tools/make_installer.sh https://github.com/<name>/<repository>/releases/latest/download` makes a program that also updates itself: put all files of `dist/` into each release there. It looks once a day, checks what it fetched against the published hash, and puts it in place when the window is closed. Without an address nothing is ever looked for.
-The installer is not signed: Windows warns about it until it is signed with a certificate (`--signTemplate` of Velopack).
-
-## Development
+## Building
 
 NASM has to be in the path (`winget install NASM.NASM`): the AVIF decoder is partly assembly.
 
-    cargo test
     cargo build --release                 (--profile quick builds faster)
+    rustview.exe --register               adds it to "Open with" for this user, --unregister removes it
+
+`bash tools/make_installer.sh` makes the installer and a portable .zip in `dist/`. With the address of this repository's releases, `https://github.com/SurajYT69/rustview/releases/latest/download`, the program also updates itself: all files of `dist/` belong into the release then. What it fetches is checked against the published hash, and put in place when the window is closed. Without an address nothing is ever looked for.
+
+## Checks
+
+    cargo test
     target/release/examples/fuzz.exe 40 <scratch folder> <pictures...>     damaged files must not end the program
     python tools/make_images.py bench-images
     bash tools/bench.sh 5 <other viewer.exe> bench-images/12mp/12mp.jpg

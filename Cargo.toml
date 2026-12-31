@@ -2,7 +2,6 @@
 name = "rustview"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
 description = "A fast, native image viewer for Windows"
 publish = false
 
@@ -39,6 +38,7 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind" # a decoder that gives up on a broken file must not take the window with it
 strip = true
+trim-paths = "all" # the folders of whoever builds it are nobody's business
 
 # for trying things out: nearly as fast to run, much faster to build
 [profile.quick]

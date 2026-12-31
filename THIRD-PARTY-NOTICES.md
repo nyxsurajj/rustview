@@ -158,3 +158,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## IS-Net (the model for removing backgrounds)
 
 https://github.com/xuebinqin/DIS, Apache-2.0. Not a part of this program: it is fetched from the releases of https://github.com/danielgatis/rembg (MIT) when the user agrees to it.
+
+## Pictures in docs/
+
+The cat is by Stefan van der Walt and the coffee by Rachel Michetti, both CC0; the rocket is by SpaceX and the galaxies by NASA, both in the public domain. Taken from the sample data of scikit-image, and enlarged with this program.

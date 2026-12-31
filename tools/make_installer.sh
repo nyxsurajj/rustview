@@ -19,5 +19,5 @@ fi
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 cp "target/$PROFILE/rustview.exe" THIRD-PARTY-NOTICES.md THIRD-PARTY-LICENSES.txt "$STAGE/"
 dotnet target/vpk/tools/net8.0/any/vpk.dll -x -y --skip-updates pack --packId rustview-app --packVersion "$version" --packDir "$STAGE" --mainExe rustview.exe \
-    --packTitle rustview --packAuthors "Suraj" --icon assets/icon/app.ico --shortcuts StartMenuRoot --skipVeloAppCheck --outputDir "$OUT"
+    --packTitle rustview --packAuthors rustview --icon assets/icon/app.ico --shortcuts StartMenuRoot --skipVeloAppCheck --outputDir "$OUT"
 rm -rf "$STAGE"; ls -la "$OUT"
