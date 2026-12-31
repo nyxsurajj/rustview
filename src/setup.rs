@@ -13,7 +13,11 @@ const UPDATES: Option<&str> = option_env!("RUSTVIEW_UPDATES");
 /// True: the program was started only for this.
 pub fn asked(arg: Option<&str>) -> bool {
     match arg {
-        Some("--register" | "--veloapp-install" | "--veloapp-updated") => register(),
+        Some("--register" | "--veloapp-install") => register(),
+        Some("--veloapp-updated") => {
+            register();
+            if let Some(root) = installed() { tidy(&root.join("packages"), env!("CARGO_PKG_VERSION")) }
+        }
         Some("--unregister") => unregister(),
         Some("--veloapp-obsolete") => {}
         Some("--veloapp-uninstall") => {
@@ -100,6 +104,14 @@ fn newer(from: &str, root: &Path) -> Option<(String, PathBuf)> {
     Some((best.version, to))
 }
 
+/// Removes the packages of other versions, which the installer leaves behind. Only when the one of this version is there.
+fn tidy(packages: &Path, mine: &str) {
+    let Ok(all) = std::fs::read_dir(packages) else { return };
+    let own = format!("-{mine}-full.nupkg");
+    let (own, other): (Vec<_>, Vec<_>) = all.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "nupkg")).partition(|p| p.to_string_lossy().ends_with(&own));
+    if !own.is_empty() { for p in other { let _ = std::fs::remove_file(p); } }
+}
+
 #[derive(Debug, PartialEq)]
 struct Release { version: String, file: String, sha256: String, size: u64 }
 
@@ -163,5 +175,18 @@ mod tests {
         assert_eq!((r.version.as_str(), r.file.as_str(), r.size), ("0.10.0", "a-0.10.0-full.nupkg", 123));
         assert!(newest(&list, "0.10.0").is_none() && newest(&list, "1.0.0").is_none());
         assert!(newest("", "0.1.0").is_none() && newest("{\"Assets\":[{}]}", "0.1.0").is_none() && newest("{{{\"", "0.1.0").is_none());
+    }
+
+    #[test]
+    fn only_packages_of_other_versions_are_removed() {
+        let d = std::env::temp_dir().join(format!("rustview-packages-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["a-0.1.0-full.nupkg", "a-0.1.1-full.nupkg", "a-10.1.1-full.nupkg", "a-0.1.1-delta.nupkg", "notes.txt"] { std::fs::write(d.join(f), "").unwrap() }
+        let left = || { let mut l: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect(); l.sort(); l };
+        tidy(&d, "0.2.0");
+        assert_eq!(left().len(), 5); // its own is not there: hands off
+        tidy(&d, "0.1.1");
+        assert_eq!(left(), ["a-0.1.1-full.nupkg", "notes.txt"]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

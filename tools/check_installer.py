@@ -25,6 +25,7 @@ menu=os.path.join(os.environ["APPDATA"],r"Microsoft\Windows\Start Menu\Programs"
 sys.argv=["x",exe,"."]; from drive import V
 v=V(pic); ok("opens a picture","4000" in v.title(),v.title()); ok("fetches the new version",wait(lambda: any(f.endswith("0.1.1-full.nupkg") for f in os.listdir(root+"\\packages"))),seen,os.listdir(root+"\\packages")); time.sleep(.6);
 v.close(); ok("0.1.1 is there after closing",wait(lambda: os.path.exists(exe) and version()=="0.1.1",30),version()); time.sleep(1.5)
+ok("the package of the old one is gone",[f for f in os.listdir(root+"\\packages") if f.endswith(".nupkg")]==["rustview-app-0.1.1-full.nupkg"],os.listdir(root+"\\packages"))
 v=V(pic); ok("and opens the picture","4000" in v.title(),v.title()); time.sleep(1); v.close(); ok("Open with still points to it",(reg(app) or "").startswith(f'"{exe}"'),reg(app)); time.sleep(1)
 r=subprocess.run([root+"\\Update.exe","--silent","uninstall"],timeout=60); ok("uninstalls",r.returncode==0 and wait(lambda: not os.path.exists(exe)),r.returncode)
 ok("nothing is left in the registry",wait(lambda: reg(app) is None and reg("Software\\RegisteredApplications","rustview") is None and reg("Software\\rustview\\Capabilities","ApplicationName") is None)); ok("nor in the start menu",not any("rustview" in f.lower() for f in os.listdir(menu))); time.sleep(3); print("left in its folder:",os.listdir(root) if os.path.exists(root) else "nothing"); ok("nor are its settings",not os.path.exists(os.path.join(os.environ["LOCALAPPDATA"],"rustview")))
