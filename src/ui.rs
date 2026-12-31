@@ -61,12 +61,41 @@ struct App {
     edit: Option<Edit>,
     lines: Option<Vec<tools::Line>>, // text found in the picture
     toast: String,
+    menu: Option<Menu>,
+    resize: Option<Resize>,
     hover: Option<Id>,
     pressed: Option<Id>,
     tip: bool,
     mouse: (f64, f64),
     asked: Option<Instant>, // when the picture that is not on screen yet was asked for
 }
+/// The menu of the right mouse button while it is open.
+struct Menu {
+    at: (f64, f64),
+    sel: Option<usize>,
+    sub: Option<(bars::Does, Vec<String>, Option<usize>)>,
+    programs: Vec<(String, IAssocHandler)>,
+}
+
+/// The question for a new size while it is open.
+struct Resize { text: [String; 2], full: (f64, f64), linked: bool, field: usize, fresh: bool, sel: Option<bars::Ask> }
+
+impl Resize {
+    fn size(&self) -> Option<(u32, u32)> {
+        let n = |i: usize| self.text[i].parse::<u32>().ok().filter(|n| *n > 0);
+        n(0).zip(n(1)).filter(|(w, h)| *w as u64 * *h as u64 <= decode::MAX_PIXELS)
+    }
+    /// The other side follows the one that was changed.
+    fn follow(&mut self) {
+        let (from, ratio) = (self.field, if self.field == 0 { self.full.1 / self.full.0 } else { self.full.0 / self.full.1 });
+        if self.linked { self.text[1 - from] = self.text[from].parse::<f64>().map_or(String::new(), |n| format!("{:.0}", (n * ratio).max(1.0))) }
+    }
+    fn percent(&mut self, p: u32) {
+        let n = |v: f64| format!("{:.0}", (v * p as f64 / 100.0).max(1.0));
+        (self.text, self.fresh) = ([n(self.full.0), n(self.full.1)], true);
+    }
+}
+
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
 impl App {
@@ -440,7 +469,7 @@ fn draw_over(p: &Painter, a: &App, b: &Input) {
         p.frame(r, 8.0 * s, s, 0x30FF_FFFF);
         p.text(&a.toast, r, 14.0 * s, Align::Centre, TEXT);
     }
-    if b.hidden { return }
+    if b.hidden { return menus(p, a, b) }
     for r in [b.top(), b.bottom(), b.strip(), b.side()] { p.fill(r, 0.0, BAR) }
     let side = b.side();
     if side.w > 0.0 { p.fill(R::new(side.x, side.y, s, side.h), 0.0, 0x20FF_FFFF) }
@@ -485,6 +514,82 @@ fn draw_over(p: &Painter, a: &App, b: &Input) {
         p.frame(r, 5.0 * s, s, 0x30FF_FFFF);
         p.text(i.tip, r, 12.0 * s, Align::Centre, TEXT);
     }
+    menus(p, a, b);
+}
+
+fn panel(p: &Painter, r: R, s: f64) {
+    for i in 1..5 { p.fill(R::new(r.x, r.y + 2.0 * s, r.w, r.h).inset(-(i as f64) * 1.5 * s), (8.0 + i as f64 * 1.5) * s, 0x1400_0000) }
+    p.fill(r, 8.0 * s, 0xFF2B_2B2B);
+    p.frame(r, 8.0 * s, s, 0x38FF_FFFF);
+}
+
+/// The right button's menu and the question for a size, over everything.
+fn menus(p: &Painter, a: &App, b: &Input) {
+    let s = b.scale;
+    if let Some(m) = &a.menu {
+        let l = bars::menu(m.at, b.win, s);
+        panel(p, l.r, s);
+        for r in &l.lines { p.fill(*r, 0.0, 0x28FF_FFFF) }
+        for &(n, r) in &l.entries {
+            if m.sel == Some(n) { p.fill(r, 5.0 * s, 0x1CFF_FFFF) }
+            if let Some((icon, name, _)) = bars::TILES.get(n) {
+                p.icon(*icon, R::new(r.x, r.y + 4.0 * s, r.w, 30.0 * s), 20.0 * s, TEXT);
+                p.text(name, R::new(r.x, r.y + 33.0 * s, r.w, 20.0 * s), 12.0 * s, Align::Centre, TEXT);
+            } else if let Some((icon, name, key, does)) = bars::ROWS[n - 4] {
+                p.icon(icon, R::new(r.x + 6.0 * s, r.y, 28.0 * s, r.h), 18.0 * s, TEXT);
+                let name = if does == bars::Does::Do(Act::Strip) && a.strip { "Hide filmstrip" } else { name };
+                p.text(name, R::new(r.x + 40.0 * s, r.y, 150.0 * s, r.h), 13.0 * s, Align::Left, TEXT);
+                p.text(key, R::new(r.x + r.w - 110.0 * s, r.y, 98.0 * s, r.h), 12.0 * s, Align::Right, DIM);
+                if !matches!(does, bars::Does::Do(_)) { p.icon(bars::INTO, R::new(r.x + r.w - 28.0 * s, r.y, 20.0 * s, r.h), 13.0 * s, DIM) }
+            }
+        }
+        if let Some((names, sel, l)) = submenu(m, &l, b) {
+            panel(p, l.r, s);
+            for &(n, r) in &l.entries {
+                if sel == Some(n) { p.fill(r, 5.0 * s, 0x1CFF_FFFF) }
+                p.text(&names[n], R::new(r.x + 12.0 * s, r.y, r.w - 20.0 * s, r.h), 13.0 * s, Align::Left, TEXT);
+            }
+        }
+    }
+    if let Some(q) = &a.resize {
+        p.fill(R::new(0.0, 0.0, b.win.0, b.win.1), 0.0, 0x9000_0000);
+        let (r, items) = bars::resize_box(b.win, s);
+        panel(p, r, s);
+        p.text("Resize image", R::new(r.x + 20.0 * s, r.y + 14.0 * s, r.w - 40.0 * s, 26.0 * s), 17.0 * s, Align::Left, TEXT);
+        for (id, i) in items {
+            let hot = q.sel == Some(id);
+            let field = match id { bars::Ask::Width => Some(0), bars::Ask::Height => Some(1), _ => None };
+            if let Some(n) = field {
+                p.text(["Width", "Height"][n], R::new(i.x, i.y - 21.0 * s, i.w, 18.0 * s), 12.0 * s, Align::Left, DIM);
+                p.fill(i, 5.0 * s, 0xFF1C_1C1C);
+                let on = q.field == n;
+                p.frame(i, 5.0 * s, if on { 2.0 } else { 1.0 } * s, if on { ACCENT } else { 0x40FF_FFFF });
+                let inside = R::new(i.x + 12.0 * s, i.y, i.w - 40.0 * s, i.h);
+                let (w, _) = p.measure(&q.text[n], 14.0 * s, Align::Left, inside.w);
+                if on && q.fresh { p.fill(R::new(inside.x - 2.0 * s, i.y + 8.0 * s, w + 4.0 * s, i.h - 16.0 * s), 2.0 * s, 0x70E8_622F) }
+                else if on { p.fill(R::new(inside.x + w + s, i.y + 9.0 * s, 1.5 * s, i.h - 18.0 * s), 0.0, TEXT) }
+                p.text(&q.text[n], inside, 14.0 * s, Align::Left, TEXT);
+                p.text("px", R::new(i.x + i.w - 32.0 * s, i.y, 22.0 * s, i.h), 12.0 * s, Align::Right, DIM);
+                continue;
+            }
+            let save = id == bars::Ask::Save;
+            let back = if save && q.size().is_none() { 0x20FF_FFFF } else if save { ACCENT } else if hot { 0x28FF_FFFF } else if id == bars::Ask::Link { 0 } else { 0x14FF_FFFF };
+            if back != 0 { p.fill(i, 5.0 * s, back) }
+            match id {
+                bars::Ask::Link => p.icon(bars::LINKED[q.linked as usize], i, 18.0 * s, if q.linked { ACCENT } else { DIM }),
+                bars::Ask::Percent(n) => p.text(&format!("{n}%"), i, 13.0 * s, Align::Centre, TEXT),
+                bars::Ask::Cancel => p.text("Cancel", i, 13.0 * s, Align::Centre, TEXT),
+                _ => p.text("Save as…", i, 13.0 * s, Align::Centre, if q.size().is_some() { TEXT } else { DIM }),
+            }
+        }
+    }
+}
+
+/// The open second list: its names, which one is chosen, where it is.
+fn submenu<'a>(m: &'a Menu, l: &bars::Menu, b: &Input) -> Option<(&'a [String], Option<usize>, bars::Menu)> {
+    let (does, names, sel) = m.sub.as_ref()?;
+    let of = l.entries.iter().find(|e| e.0 >= 4 && bars::ROWS[e.0 - 4].is_some_and(|r| r.3 == *does))?.1;
+    Some((names, *sel, bars::submenu(of, l.r, names.len(), b.win, b.scale)))
 }
 
 fn line_on(pic: R, l: &tools::Line) -> R {
@@ -565,7 +670,7 @@ fn key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Act> {
     Some(match VIRTUAL_KEY(vk) {
         VK_OEM_PLUS | VK_ADD => Act::Closer, // with Ctrl or Shift too
         VK_OEM_MINUS | VK_SUBTRACT => Act::Farther,
-        VK_C if ctrl => Act::Copy,
+        VK_C if ctrl => if shift { Act::CopyPath } else { Act::Copy },
         VK_P if ctrl => Act::Print,
         VK_S if ctrl => Act::Save,
         VK_0 | VK_NUMPAD0 => Act::Fit,
@@ -579,13 +684,12 @@ fn key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Act> {
         VK_END => Act::Last,
         VK_DELETE => Act::Delete,
         VK_1 | VK_NUMPAD1 => Act::ActualSize,
-        VK_F => Act::Fit,
         VK_F11 | VK_RETURN => Act::FullScreen,
         VK_F5 => Act::Slides,
         VK_E => Act::Edit,
         VK_I => Act::Info,
         VK_T => Act::Text,
-        VK_B => Act::Strip,
+        VK_B | VK_F => Act::Strip,
         _ => return None,
     })
 }
@@ -652,7 +756,23 @@ fn act(hwnd: HWND, what: Act) {
             if full { full_screen(hwnd) }
             change(&|a| (a.edit, a.view, a.lines) = (Some(Edit { turns: a.turns, ..Default::default() }), View::default(), None));
         }
-        Act::Crop | Act::FlipH | Act::FlipV | Act::Reset | Act::Cancel | Act::Save => {}
+        Act::Crop | Act::FlipH | Act::FlipV | Act::Reset | Act::Cancel => {}
+        Act::Save => {
+            let Some((p, turns)) = path.zip(APP.with_borrow(|a| Some(a.turns))) else { return };
+            com();
+            if let Some(to) = tools::ask_where(hwnd, &p, "", turns == 0) { save_as(hwnd, p, to, Edit { turns, ..Default::default() }, None) }
+        }
+        Act::Resize => {
+            if !path.as_ref().is_some_and(|p| tools::editable(p)) { return toast(hwnd, "Animations cannot be resized here") }
+            if full { full_screen(hwnd) }
+            change(&|a| if let (Some(full), Some(p)) = (a.size(), &a.pic) && !p.preview {
+                a.resize = Some(Resize { text: [format!("{:.0}", full.0), format!("{:.0}", full.1)], full, linked: true, field: 0, fresh: true, sel: None });
+            });
+        }
+        Act::SetLock => {
+            let Some(p) = path else { return };
+            work(hwnd, move || tools::set_lock_screen(&p), |hwnd, r| toast(hwnd, r.map_or_else(|e| format!("Not set: {}", e.message()), |()| "Set as lock screen".into())));
+        }
         Act::Reveal | Act::CopyPath | Act::Background | Act::Print | Act::Share => {
             let Some(p) = path else { return };
             com();
@@ -678,13 +798,13 @@ fn leave_edit(hwnd: HWND) {
 fn save(hwnd: HWND) {
     let Some((from, e)) = APP.with_borrow(|a| a.path().cloned().zip(a.edit)) else { return };
     com();
-    let Some(to) = tools::ask_where(hwnd, &from) else { return };
-    save_as(hwnd, from, to, e);
+    let Some(to) = tools::ask_where(hwnd, &from, " edited", false) else { return };
+    save_as(hwnd, from, to, e, None);
 }
 
-fn save_as(hwnd: HWND, from: PathBuf, to: PathBuf, e: Edit) {
+fn save_as(hwnd: HWND, from: PathBuf, to: PathBuf, e: Edit, size: Option<(u32, u32)>) {
     toast(hwnd, "Saving…");
-    work(hwnd, move || { let r = edit::save(&from, &to, &e); (from, to, r) }, |hwnd, (from, to, r)| match r {
+    work(hwnd, move || { let r = edit::save(&from, &to, &e, size); (from, to, r) }, |hwnd, (from, to, r)| match r {
         Ok(()) => {
             thumbs::forget(Some(&to));
             let beside = from.parent() == to.parent();
@@ -747,18 +867,23 @@ fn open_with(hwnd: HWND) {
     if !items.is_empty() { items.push(None) }
     items.push(Some("Choose another program…".into()));
     let Some(n) = choose(hwnd, Act::OpenWith, &items, None) else { return };
-    if let Some((name, h)) = programs.get(n) {
-        if let Err(e) = tools::open_in(h, &p) { toast(hwnd, format!("{name} did not open: {}", e.message())) }
+    open_in(hwnd, programs.get(n), &p);
+}
+
+/// None: the user is asked for a program.
+fn open_in(hwnd: HWND, program: Option<&(String, IAssocHandler)>, p: &Path) {
+    if let Some((name, h)) = program {
+        if let Err(e) = tools::open_in(h, p) { toast(hwnd, format!("{name} did not open: {}", e.message())) }
         return;
     }
-    let p = wide(&p);
+    let p = wide(p);
     let info = OPENASINFO { pcszFile: PCWSTR(p.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION };
     unsafe { let _ = SHOpenWithDialog(Some(hwnd), &info); }
 }
 
 fn zoom_menu(hwnd: HWND) {
     const STEPS: [f64; 7] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
-    let mut items = vec![Some("Fit to window\tF".to_string()), None];
+    let mut items = vec![Some("Fit to window\t0".to_string()), None];
     items.extend(STEPS.iter().map(|z| Some(format!("{:.0}%", z * 100.0))));
     let now = APP.with_borrow(|a| a.view.zoom.map_or(Some(0), |z| STEPS.iter().position(|s| (s - z).abs() < 1e-6).map(|i| i + 2)));
     let Some(n) = choose(hwnd, Act::ZoomMenu, &items, now) else { return };
@@ -849,21 +974,182 @@ fn stop_slides(hwnd: HWND) {
 }
 
 fn menu(hwnd: HWND, at: LPARAM) {
-    const ITEMS: &[Option<(Act, &str)>] = &[
-        Some((Act::Fit, "Fit to window\tF")), Some((Act::ActualSize, "Actual size\t1")), Some((Act::Right, "Rotate right\tR")), Some((Act::Left, "Rotate left\tShift+R")), None,
-        Some((Act::FullScreen, "Full screen\tF11")), Some((Act::Slides, "Slide show\tF5")), None,
-        Some((Act::Copy, "Copy\tCtrl+C")), Some((Act::Reveal, "Show in Explorer")), Some((Act::Edit, "Edit\tE")), Some((Act::Print, "Print\tCtrl+P")), Some((Act::Share, "Share")), None,
-        Some((Act::Delete, "Move to Recycle Bin\tDel")),
-    ];
-    if APP.with_borrow(|a| a.path().is_none() || a.edit.is_some()) { return }
     let (x, y) = xy(at);
     let mut p = POINT { x, y };
-    if at.0 == -1 { // from the keyboard
-        p = POINT { x: 40, y: 60 };
-        unsafe { let _ = ClientToScreen(hwnd, &mut p); }
+    unsafe { let _ = ScreenToClient(hwnd, &mut p); }
+    if at.0 == -1 { p = POINT { x: 40, y: 60 } } // from the keyboard
+    APP.with_borrow_mut(|a| if a.path().is_some() && a.edit.is_none() && a.resize.is_none() && a.surface.is_some() {
+        a.menu = Some(Menu { at: (p.x as f64, p.y as f64), sel: (at.0 == -1).then_some(4), sub: None, programs: Vec::new() });
+        (a.hover, a.tip, a.drag) = (None, false, None);
+    });
+    redraw(hwnd);
+}
+
+/// Opens the second list of the chosen entry, or closes it when there is none.
+fn open_sub(hwnd: HWND) {
+    let Some((path, does, open)) = APP.with_borrow(|a| {
+        let m = a.menu.as_ref()?;
+        let does = m.sel.filter(|n| *n >= 4).and_then(|n| bars::ROWS[n - 4]).map(|r| r.3);
+        Some((a.path().cloned()?, does, m.sub.as_ref().map(|s| s.0)))
+    }) else { return };
+    if does == open { return }
+    let sub = match does {
+        Some(bars::Does::SetAs) => Some((bars::Does::SetAs, bars::SET_AS.iter().map(|s| s.0.to_string()).collect(), None)),
+        Some(bars::Does::OpenWith) => {
+            com();
+            let mut programs = tools::programs(&path);
+            programs.truncate(8);
+            let mut names: Vec<_> = programs.iter().map(|p| p.0.clone()).collect();
+            names.push("Choose another program…".into());
+            APP.with_borrow_mut(|a| if let Some(m) = &mut a.menu { m.programs = programs });
+            Some((bars::Does::OpenWith, names, None))
+        }
+        _ => None,
+    };
+    APP.with_borrow_mut(|a| if let Some(m) = &mut a.menu { m.sub = sub });
+    redraw(hwnd);
+}
+
+/// Does what is chosen in the menu.
+fn chosen(hwnd: HWND) {
+    let Some((sel, sub, programs)) = APP.with_borrow_mut(|a| {
+        let m = a.menu.as_ref()?;
+        // an entry with a list of its own stays open until something in the list is chosen
+        if m.sub.as_ref().is_some_and(|s| s.2.is_none()) { return None }
+        a.menu.take().map(|m| (m.sel, m.sub, m.programs))
+    }) else { return };
+    redraw(hwnd);
+    match (sub, sel) {
+        (Some((bars::Does::OpenWith, _, Some(n))), _) => if let Some(p) = APP.with_borrow(|a| a.path().cloned()) { open_in(hwnd, programs.get(n), &p) },
+        (Some((_, _, Some(n))), _) => act(hwnd, bars::SET_AS[n].1),
+        (_, Some(n)) if n < 4 => act(hwnd, bars::TILES[n].2),
+        (_, Some(n)) => if let Some((_, _, _, bars::Does::Do(what))) = bars::ROWS[n - 4] { act(hwnd, what) },
+        _ => {}
     }
-    let items: Vec<_> = ITEMS.iter().map(|i| i.map(|i| i.1.to_string())).collect();
-    if let Some(Some((what, _))) = popup(hwnd, &items, None, p, TPM_LEFTALIGN).map(|n| ITEMS[n]) { act(hwnd, what) }
+}
+
+/// While the menu or the question for a size is open, mouse and keys are for it. True: the message is dealt with.
+fn over_everything(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    let (menu, ask) = APP.try_with(|a| a.try_borrow().map_or((false, false), |a| (a.menu.is_some(), a.resize.is_some()))).unwrap_or_default();
+    if !menu && !ask { return false }
+    let (x, y) = { let (x, y) = xy(lp); (x as f64, y as f64) };
+    match msg {
+        WM_MOUSEWHEEL | WM_XBUTTONUP | WM_MOUSELEAVE => true,
+        WM_CONTEXTMENU => ask,
+        WM_SIZE => { APP.with_borrow_mut(|a| a.menu = None); false }
+        WM_MOUSEMOVE if menu => {
+            let moved = APP.with_borrow_mut(|a| {
+                let b = a.bars();
+                let Some(m) = &mut a.menu else { return false };
+                let l = bars::menu(m.at, b.win, b.scale);
+                if let Some((_, was, s)) = submenu(m, &l, &b) && s.r.has(x, y) {
+                    let now = s.entries.iter().find(|e| e.1.has(x, y)).map(|e| e.0);
+                    if let Some(sub) = &mut m.sub { sub.2 = now }
+                    return now != was;
+                }
+                let now = l.entries.iter().find(|e| e.1.has(x, y)).map(|e| e.0);
+                if let Some(sub) = &mut m.sub { sub.2 = None }
+                // on the way to the second list its entry stays chosen
+                let moved = now != m.sel && (now.is_some() || m.sub.is_none());
+                if moved { m.sel = now }
+                moved
+            });
+            if moved { open_sub(hwnd); redraw(hwnd) }
+            true
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN if menu => {
+            let inside = APP.with_borrow(|a| {
+                let b = a.bars();
+                a.menu.as_ref().is_some_and(|m| { let l = bars::menu(m.at, b.win, b.scale); l.r.has(x, y) || submenu(m, &l, &b).is_some_and(|s| s.2.r.has(x, y)) })
+            });
+            if !inside { APP.with_borrow_mut(|a| a.menu = None); redraw(hwnd) }
+            true
+        }
+        WM_LBUTTONUP if menu => { over_everything(hwnd, WM_MOUSEMOVE, wp, lp); chosen(hwnd); true }
+        WM_KEYDOWN | WM_SYSKEYDOWN if menu => {
+            let k = VIRTUAL_KEY(wp.0 as u16);
+            match k {
+                VK_ESCAPE | VK_LEFT if APP.with_borrow(|a| a.menu.as_ref().is_some_and(|m| m.sub.as_ref().is_some_and(|s| s.2.is_some()))) => APP.with_borrow_mut(|a| if let Some(s) = a.menu.as_mut().and_then(|m| m.sub.as_mut()) { s.2 = None }),
+                VK_ESCAPE => APP.with_borrow_mut(|a| a.menu = None),
+                VK_RIGHT | VK_RETURN | VK_SPACE if APP.with_borrow(|a| a.menu.as_ref().is_some_and(|m| m.sub.as_ref().is_some_and(|s| s.2.is_none()))) => APP.with_borrow_mut(|a| if let Some(s) = a.menu.as_mut().and_then(|m| m.sub.as_mut()) { s.2 = Some(0) }),
+                VK_RETURN | VK_SPACE => chosen(hwnd),
+                VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
+                    APP.with_borrow_mut(|a| if let Some(m) = &mut a.menu {
+                        if let Some((_, names, Some(n))) = &mut m.sub {
+                            if k == VK_DOWN { *n = (*n + 1) % names.len() } else if k == VK_UP { *n = (*n + names.len() - 1) % names.len() }
+                            return;
+                        }
+                        let all: Vec<usize> = (0..4).chain((0..bars::ROWS.len()).filter(|i| bars::ROWS[*i].is_some()).map(|i| i + 4)).collect();
+                        let at = m.sel.and_then(|s| all.iter().position(|n| *n == s));
+                        let (down, tile) = (k == VK_DOWN || k == VK_RIGHT, at.is_some_and(|i| i < 4));
+                        m.sel = Some(all[match at {
+                            None => 4,
+                            Some(_) if tile && k == VK_DOWN => 4,
+                            Some(_) if tile && k == VK_UP => all.len() - 1,
+                            Some(i) if down => (i + 1) % all.len(),
+                            Some(i) => (i + all.len() - 1) % all.len(),
+                        }]);
+                    });
+                    open_sub(hwnd);
+                }
+                _ => {}
+            }
+            redraw(hwnd);
+            true
+        }
+        WM_MOUSEMOVE => {
+            APP.with_borrow_mut(|a| { let b = a.bars(); if let Some(q) = &mut a.resize { q.sel = bars::resize_box(b.win, b.scale).1.into_iter().find(|i| i.1.has(x, y)).map(|i| i.0) } });
+            redraw(hwnd);
+            true
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => true,
+        WM_LBUTTONUP => {
+            let id = APP.with_borrow(|a| { let b = a.bars(); bars::resize_box(b.win, b.scale).1.into_iter().find(|i| i.1.has(x, y)).map(|i| i.0) });
+            if let Some(id) = id { answer(hwnd, id) }
+            true
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let k = VIRTUAL_KEY(wp.0 as u16);
+            match k {
+                VK_ESCAPE => answer(hwnd, bars::Ask::Cancel),
+                VK_RETURN => answer(hwnd, bars::Ask::Save),
+                _ => APP.with_borrow_mut(|a| if let Some(q) = &mut a.resize {
+                    let digit = match k.0 { n @ 0x30..=0x39 => Some(n - 0x30), n @ 0x60..=0x69 => Some(n - 0x60), _ => None };
+                    if k == VK_TAB { (q.field, q.fresh) = (1 - q.field, true); return }
+                    if digit.is_none() && k != VK_BACK { return }
+                    if std::mem::replace(&mut q.fresh, false) { q.text[q.field].clear() } else if digit.is_none() { q.text[q.field].pop(); }
+                    if let Some(d) = digit && q.text[q.field].len() < 5 && (d > 0 || !q.text[q.field].is_empty()) { q.text[q.field].push((b'0' + d as u8) as char) }
+                    q.follow();
+                }),
+            }
+            redraw(hwnd);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A button or field of the question for a size.
+fn answer(hwnd: HWND, id: bars::Ask) {
+    use bars::Ask::*;
+    let done = APP.with_borrow_mut(|a| {
+        let q = a.resize.as_mut()?;
+        match id {
+            Width => (q.field, q.fresh) = (0, true),
+            Height => (q.field, q.fresh) = (1, true),
+            Link => { q.linked = !q.linked; q.follow() }
+            Percent(p) => q.percent(p),
+            Cancel => a.resize = None,
+            Save => return q.size(),
+        }
+        None
+    });
+    redraw(hwnd);
+    let (Some(size), Some((from, turns))) = (done, APP.with_borrow(|a| a.path().cloned().map(|p| (p, a.turns)))) else { return };
+    com();
+    let Some(to) = tools::ask_where(hwnd, &from, &format!(" {}x{}", size.0, size.1), false) else { return };
+    APP.with_borrow_mut(|a| a.resize = None);
+    save_as(hwnd, from, to, Edit { turns, ..Default::default() }, Some(size));
 }
 
 fn com() {
@@ -1015,6 +1301,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let redraw = || unsafe { let _ = InvalidateRect(Some(hwnd), None, false); };
     let point = || { let (x, y) = xy(lp); (x as f64, y as f64) };
     unsafe {
+        if over_everything(hwnd, msg, wp, lp) { return LRESULT(0) }
         match msg {
             WM_PAINT => {
                 let _ = ValidateRect(Some(hwnd), None);
@@ -1055,7 +1342,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             m if m == WM_APP + 20 && trace::on() => {
                 if let Some((from, e)) = APP.with_borrow(|a| a.path().cloned().zip(a.edit)) {
                     let to = from.with_file_name(format!("{} edited.jpg", from.file_stem().unwrap_or_default().to_string_lossy()));
-                    if !to.exists() { save_as(hwnd, from, to, e) }
+                    if !to.exists() { save_as(hwnd, from, to, e, None) }
+                } else if let Some((from, size)) = APP.with_borrow_mut(|a| a.path().cloned().zip(a.resize.take().and_then(|q| q.size()))) {
+                    let to = from.with_file_name(format!("{} resized.jpg", from.file_stem().unwrap_or_default().to_string_lossy()));
+                    if !to.exists() { save_as(hwnd, from, to, Edit::default(), Some(size)) }
                 }
             }
             WM_MOUSELEAVE => {
@@ -1185,6 +1475,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CAPTURECHANGED => APP.with_borrow_mut(|a| (a.drag, a.pressed) = (None, None)),
             WM_XBUTTONUP => { step(hwnd, if wp.0 >> 16 == 1 { -1 } else { 1 }); return LRESULT(1) }
             WM_CONTEXTMENU => menu(hwnd, lp),
+            WM_ACTIVATE if wp.0 & 0xFFFF == 0 => if APP.with_borrow_mut(|a| a.menu.take()).is_some() { redraw() },
             WM_DROPFILES => {
                 let d = HDROP(wp.0 as _);
                 let mut buf = vec![0u16; DragQueryFileW(d, 0, None) as usize + 1];

@@ -115,10 +115,36 @@ pub fn render(i: &Img, e: &Edit) -> Img {
     Img { w: cw as u32, h: ch as u32, bgra: out, orientation: 1 }
 }
 
+/// To another size, with Windows' best filter.
+pub fn resize(i: &Img, w: u32, h: u32) -> Result<Img> {
+    if w == 0 || h == 0 || w as u64 * h as u64 > decode::MAX_PIXELS { return Err(decode::too_big()) }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        // clear pixels have no colour to give to their neighbours
+        let from = f.CreateBitmapFromMemory(i.w, i.h, &GUID_WICPixelFormat32bppBGRA, i.w * 4, &i.bgra)?;
+        let clear = f.CreateFormatConverter()?;
+        clear.Initialize(&from, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let s = f.CreateBitmapScaler()?;
+        s.Initialize(&clear, w, h, WICBitmapInterpolationModeHighQualityCubic)?;
+        let back = f.CreateFormatConverter()?;
+        back.Initialize(&s, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let mut bgra = vec![0; w as usize * h as usize * 4];
+        back.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
+        Ok(Img { w, h, bgra, orientation: 1 })
+    }
+}
+
 /// Reads `from`, edits it and writes `to` (JPEG, PNG, TIFF or BMP by its name). The camera's details go along from JPEG to JPEG.
-pub fn save(from: &Path, to: &Path, e: &Edit) -> Result<()> {
-    let img = render(&decode::whole(from, decode::MAX_PIXELS)?, e);
-    let ext = to.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+pub fn save(from: &Path, to: &Path, e: &Edit, size: Option<(u32, u32)>) -> Result<()> {
+    let ext_of = |p: &Path| p.extension().unwrap_or_default().to_string_lossy().to_lowercase().replace("jpeg", "jpg");
+    let ext = ext_of(to);
+    if !e.changed() && size.is_none() && ext == ext_of(from) {
+        // nothing to change: the file itself, without another round of compression
+        if from != to { std::fs::copy(from, to)?; }
+        return Ok(());
+    }
+    let mut img = render(&decode::whole(from, decode::MAX_PIXELS)?, e);
+    if let Some((w, h)) = size { img = resize(&img, w, h)? }
     let kind = match ext.as_str() {
         "png" => GUID_ContainerFormatPng,
         "tif" | "tiff" => GUID_ContainerFormatTiff,
@@ -279,13 +305,19 @@ mod tests {
         e.turn(true);
         for name in ["b.jpg", "b.png", "b.tif", "a.bmp"] {
             let to = dir.join(name);
-            save(&bmp, &to, &e).unwrap();
+            save(&bmp, &to, &e, None).unwrap();
             let b = decode::whole(&to, 10_000).unwrap();
             assert_eq!((b.w, b.h), (20, 20), "{name}");
             assert!(b.bgra[2] > 240 && b.bgra[0] < 12, "{name}: the red half");
         }
-        assert!(save(&dir.join("none.png"), &dir.join("b.png"), &e).is_err());
+        assert!(save(&dir.join("none.png"), &dir.join("b.png"), &e, None).is_err());
         assert!(decode::whole(&dir.join("b.png"), 10_000).is_ok());
+        save(&bmp, &dir.join("small.png"), &Edit::default(), Some((10, 7))).unwrap();
+        let s = decode::whole(&dir.join("small.png"), 10_000).unwrap();
+        assert_eq!((s.w, s.h), (10, 7));
+        assert!(save(&bmp, &dir.join("huge.png"), &Edit::default(), Some((60_000, 60_000))).is_err());
+        save(&bmp, &dir.join("same.bmp"), &Edit::default(), None).unwrap();
+        assert_eq!(std::fs::read(&bmp).unwrap(), std::fs::read(dir.join("same.bmp")).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

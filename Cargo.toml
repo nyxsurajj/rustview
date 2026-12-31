@@ -12,7 +12,7 @@ zune-core = "0.5"
 windows-numerics = "0.3"
 windows-collections = "0.3"
 windows = { version = "0.62", features = [
-    "ApplicationModel_DataTransfer", "Foundation", "Foundation_Collections", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "Globalization",
+    "ApplicationModel_DataTransfer", "Foundation", "Foundation_Collections", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "System_UserProfile", "Globalization",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",

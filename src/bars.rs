@@ -5,6 +5,7 @@ pub enum Act {
     Close, Next, Prev, First, Last, Delete, Copy, CopyPath, Reveal, Background, ActualSize, Fit, Right, Left, Closer, Farther, FullScreen, Slides,
     Edit, Print, Share, Info, Text, Strip, More, OpenWith, ZoomMenu, FitOrActual,
     // while editing
+    SetLock, Resize,
     Crop, FlipH, FlipV, Reset, Cancel, Save,
 }
 
@@ -93,7 +94,7 @@ impl Input {
         put(Act::OpenWith, w - (ow + 6.0) * s, ty, ow, Some(if named { '\u{e136}' } else { '\u{e5da}' }), if named { "Open with" } else { "" }, "Open with another program");
 
         let by = self.bottom().y + 2.0 * s;
-        put(Act::Strip, 6.0 * s, by, 40.0, Some('\u{e836}'), "", "Show the folder's pictures (B)");
+        put(Act::Strip, 6.0 * s, by, 40.0, Some('\u{e836}'), "", "Show the folder's pictures (F)");
         put(Act::Slides, 50.0 * s, by, 40.0, Some('\u{ed32}'), "", "Slide show (F5)");
         if wide > 560.0 {
             let c = if wide > 860.0 { w / 2.0 } else { 140.0 * s };
@@ -125,6 +126,64 @@ impl Input {
         let b = self.bottom();
         (b.h > 0.0 && self.win.0 / self.scale > 860.0).then(|| R::new(104.0 * self.scale, b.y, self.win.0 / 2.0 - 160.0 * self.scale, b.h))
     }
+}
+
+/// The menu of the right mouse button.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Does { Do(Act), OpenWith, SetAs }
+pub const TILES: [(char, &str, Act); 4] = [('\u{e1ca}', "Copy", Act::Copy), ('\u{e3b4}', "Edit", Act::Edit), ('\u{ed52}', "Share", Act::Share), ('\u{e4a6}', "Delete", Act::Delete)];
+/// None is a line between two groups.
+pub const ROWS: [Option<(char, &str, &str, Does)>; 9] = [
+    Some(('\u{e248}', "Save as", "Ctrl+S", Does::Do(Act::Save))), Some(('\u{e5da}', "Open with", "", Does::OpenWith)), Some(('\u{e198}', "Copy as path", "Ctrl+Shift+C", Does::Do(Act::CopyPath))), None,
+    Some(('\u{ed6e}', "Resize image", "", Does::Do(Act::Resize))), Some(('\u{e2cc}', "Set as", "", Does::SetAs)), None,
+    Some(('\u{e464}', "Show filmstrip", "F", Does::Do(Act::Strip))), Some(('\u{ed32}', "Start slideshow", "F5", Does::Do(Act::Slides))),
+];
+pub const SET_AS: [(&str, Act); 2] = [("Background", Act::Background), ("Lock screen", Act::SetLock)];
+pub const INTO: char = '\u{e13a}';
+pub const LINKED: [char; 2] = ['\u{e2e4}', '\u{e2e2}'];
+
+/// Its box; its entries by number (the tiles, then the rows); its lines.
+pub struct Menu { pub r: R, pub entries: Vec<(usize, R)>, pub lines: Vec<R> }
+
+pub fn menu(at: (f64, f64), win: (f64, f64), s: f64) -> Menu {
+    let (w, row, tile, gap) = (304.0 * s, 34.0 * s, 58.0 * s, 9.0 * s);
+    let h = 12.0 * s + tile + gap + ROWS.iter().map(|r| if r.is_some() { row } else { gap }).sum::<f64>();
+    let x = if at.0 + w > win.0 { (at.0 - w).max(0.0) } else { at.0 };
+    let r = R::new(x, at.1.min(win.1 - h).max(0.0), w, h);
+    let (x, mut y) = (r.x + 5.0 * s, r.y + 6.0 * s);
+    let each = (w - 10.0 * s) / 4.0;
+    let mut entries: Vec<_> = (0..4).map(|i| (i, R::new(x + i as f64 * each, y, each, tile))).collect();
+    y += tile;
+    let line = |y: f64| R::new(r.x, y + gap / 2.0, w, s);
+    let mut lines = vec![line(y)];
+    y += gap;
+    for (i, e) in ROWS.iter().enumerate() {
+        if e.is_some() { entries.push((i + 4, R::new(x, y, w - 10.0 * s, row))); y += row } else { lines.push(line(y)); y += gap }
+    }
+    Menu { r, entries, lines }
+}
+
+/// The second list, beside the entry it belongs to.
+pub fn submenu(of: R, menu: R, n: usize, win: (f64, f64), s: f64) -> Menu {
+    let (w, row) = (230.0 * s, 34.0 * s);
+    let h = n as f64 * row + 10.0 * s;
+    let x = if menu.x + menu.w + w <= win.0 { menu.x + menu.w - 4.0 * s } else { (menu.x - w + 4.0 * s).max(0.0) };
+    let r = R::new(x, (of.y - 5.0 * s).min(win.1 - h).max(0.0), w, h);
+    Menu { r, entries: (0..n).map(|i| (i, R::new(r.x + 5.0 * s, r.y + 5.0 * s + i as f64 * row, w - 10.0 * s, row))).collect(), lines: Vec::new() }
+}
+
+/// The window that asks for a new size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ask { Width, Height, Link, Percent(u32), Cancel, Save }
+pub fn resize_box(win: (f64, f64), s: f64) -> (R, Vec<(Ask, R)>) {
+    let (w, h) = (380.0 * s, 236.0 * s);
+    let r = R::new(((win.0 - w) / 2.0).round(), ((win.1 - h) / 2.0).round().max(0.0), w, h);
+    let at = |x: f64, y: f64, w: f64, h: f64| R::new(r.x + x * s, r.y + y * s, w * s, h * s);
+    let mut v = vec![(Ask::Width, at(20.0, 74.0, 146.0, 36.0)), (Ask::Link, at(172.0, 74.0, 36.0, 36.0)), (Ask::Height, at(214.0, 74.0, 146.0, 36.0))];
+    for (i, p) in [25, 50, 75, 200].into_iter().enumerate() { v.push((Ask::Percent(p), at(20.0 + i as f64 * 87.0, 124.0, 79.0, 32.0))) }
+    v.push((Ask::Cancel, at(20.0, 182.0, 166.0, 36.0)));
+    v.push((Ask::Save, at(194.0, 182.0, 166.0, 36.0)));
+    (r, v)
 }
 
 /// The slider is even in steps of "so many times closer". 0 is the fitted size.
@@ -159,6 +218,19 @@ mod tests {
         let i = Input { win: (800.0, 600.0), scale: 1.0, hidden: true, strip: true, info: true, ..Default::default() };
         assert_eq!(i.area(), R::new(0.0, 0.0, 800.0, 600.0));
         assert!(i.items().is_empty());
+    }
+
+    #[test]
+    fn menus_stay_inside_the_window() {
+        for s in [1.0, 2.0] { for at in [(0.0, 0.0), (489.0, 340.0), (200.0, 339.0), (300.0, 20.0)] {
+            let win = (LEAST * s, 390.0 * s);
+            let m = menu((at.0 * s, at.1 * s), win, s);
+            for n in [1, 2, 9] {
+                for r in [m.r, submenu(m.entries[5].1, m.r, n, win, s).r] { assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= win.0 && r.y + r.h <= win.1, "{r:?} {at:?} {s}") }
+            }
+            assert_eq!(m.entries.len(), 11);
+            for w in m.entries[4..].windows(2) { assert!(w[0].1.y + w[0].1.h <= w[1].1.y + 0.01) }
+        } }
     }
 
     #[test]

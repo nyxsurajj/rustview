@@ -49,7 +49,7 @@ pub fn print(path: &Path, turns: u8) -> Result<()> {
         let dir = std::env::temp_dir().join(APP_NAME);
         std::fs::create_dir_all(&dir)?;
         let to = dir.join(path.file_stem().unwrap_or_default()).with_extension("jpg");
-        edit::save(path, &to, &Edit { turns, ..Default::default() })?;
+        edit::save(path, &to, &Edit { turns, ..Default::default() }, None)?;
         to
     };
     let (file, class) = (wide(&file), wide("SystemFileAssociations\\image"));
@@ -89,12 +89,19 @@ pub fn set_background(path: &Path) -> Result<()> {
     unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(wide(path).as_mut_ptr().cast()), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }
 }
 
-/// The question "where to?" for an edited picture. None: cancelled.
-pub fn ask_where(hwnd: HWND, from: &Path) -> Option<PathBuf> {
+pub fn set_lock_screen(path: &Path) -> Result<()> {
+    windows::System::UserProfile::LockScreen::SetImageFileAsync(share_file(path)?.file())?.join()
+}
+
+/// The question "where to?" for a picture. `added` goes behind its name; `same`: its own format is offered whatever it is. None: cancelled.
+pub fn ask_where(hwnd: HWND, from: &Path, added: &str, same: bool) -> Option<PathBuf> {
     use windows::Win32::{System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance}, UI::Shell::Common::COMDLG_FILTERSPEC};
     unsafe {
         let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let kinds = [("JPEG", "*.jpg;*.jpeg", "jpg"), ("PNG", "*.png", "png"), ("TIFF", "*.tif;*.tiff", "tif"), ("BMP", "*.bmp", "bmp")];
+        let own = from.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let (name, star) = (own.to_uppercase(), format!("*.{own}"));
+        let mut kinds = vec![("JPEG", "*.jpg;*.jpeg", "jpg"), ("PNG", "*.png", "png"), ("TIFF", "*.tif;*.tiff", "tif"), ("BMP", "*.bmp", "bmp")];
+        if same && !kinds.iter().any(|k| k.1.split(';').any(|e| e == star)) { kinds.insert(0, (&name, &star, &own)) }
         let texts: Vec<_> = kinds.iter().map(|k| (wide(k.0), wide(k.1))).collect();
         let specs: Vec<_> = texts.iter().map(|t| COMDLG_FILTERSPEC { pszName: PCWSTR(t.0.as_ptr()), pszSpec: PCWSTR(t.1.as_ptr()) }).collect();
         d.SetFileTypes(&specs).ok()?;
@@ -102,7 +109,7 @@ pub fn ask_where(hwnd: HWND, from: &Path) -> Option<PathBuf> {
         let k = kinds.iter().position(|k| k.1.split(';').any(|e| e[2..] == ext)).unwrap_or(0);
         d.SetFileTypeIndex(k as u32 + 1).ok()?;
         d.SetDefaultExtension(PCWSTR(wide(kinds[k].2).as_ptr())).ok()?;
-        d.SetFileName(PCWSTR(wide(format!("{} edited.{}", from.file_stem().unwrap_or_default().to_string_lossy(), kinds[k].2)).as_ptr())).ok()?;
+        d.SetFileName(PCWSTR(wide(format!("{}{added}.{}", from.file_stem().unwrap_or_default().to_string_lossy(), kinds[k].2)).as_ptr())).ok()?;
         if let Some(Ok(dir)) = from.parent().map(|p| SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(p).as_ptr()), None)) { let _ = d.SetFolder(&dir); }
         d.Show(Some(hwnd)).ok()?;
         let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

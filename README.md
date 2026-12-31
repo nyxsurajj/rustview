@@ -10,11 +10,11 @@ A fast, native image viewer for Windows 10 and 11. (Working name: it is set in `
 | Right, Space, PgDn / Left, Backspace, PgUp | next / previous |
 | Home / End | first / last |
 | Wheel, + / - ; drag | zoom; pan |
-| F, 0 / 1 / double click | fit / 100 % / switch between them |
+| 0 / 1 / double click | fit / 100 % / switch between them |
 | R / Shift+R | rotate (on screen only; the file is not changed) |
 | F11, Enter / F5 | full screen / slide show |
 | E ; Ctrl+S | edit: crop, turn, flip, brightness, contrast, saturation, warmth ; save as a new file |
-| I / B / T | details / strip of the folder's pictures / find text in the picture (Windows' own recognition, on this PC) |
+| I / F / T | details / strip of the folder's pictures / find text in the picture (Windows' own recognition, on this PC) |
 | Ctrl+P | print |
 | Ctrl+C / Del | copy / move to the Recycle Bin |
 | Esc | leave editing or full screen, close |
