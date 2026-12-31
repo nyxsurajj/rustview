@@ -31,7 +31,7 @@ class V:
         bi = (ctypes.c_int32 * 10)(40, w, -h, 1 | 32 << 16, 0, 0, 0, 0, 0, 0); g.GetDIBits(m, b, 0, h, buf, bi, 0)
         g.DeleteDC(m); g.DeleteObject(b); u.ReleaseDC(None, dc)
         return Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
-    def shot(s, name): i = s.grab(); i.thumbnail((640, 400)); i.save(f"{out}/{name}.png"); print(f"{name:12} {s.title()}")
+    def shot(s, name): i = s.grab(); i.save(f"{out}/{name}.png"); print(f"{name:12} {s.title()}")
     def wheel(s, n, wait=.02): x0, y0, x1, y1 = s.rect(); u.PostMessageW(s.h, 0x20A, (n & 0xFFFF) << 16, (((y0 + y1) // 2) << 16) | ((x0 + x1) // 2)); time.sleep(wait)
     def events(s, what): return [float(l.split()[-1]) for l in open(s.trace) if what in l]
     def close(s): u.PostMessageW(s.h, 0x10, 0, 0); c = s.p.wait(5); assert c == 0, c

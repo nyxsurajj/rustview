@@ -15,6 +15,11 @@ impl Mat {
             e: self.e * o.a + self.f * o.c + o.e, f: self.e * o.b + self.f * o.d + o.f,
         }
     }
+    pub fn inverse(self) -> Mat {
+        let n = self.a * self.d - self.b * self.c;
+        let (a, b, c, d) = (self.d / n, -self.b / n, -self.c / n, self.a / n);
+        Mat { a, b, c, d, e: -(self.e * a + self.f * c), f: -(self.e * b + self.f * d) }
+    }
     pub fn at(self, x: f64, y: f64) -> (f64, f64) { (x * self.a + y * self.c + self.e, x * self.b + y * self.d + self.f) }
 }
 
@@ -41,6 +46,12 @@ pub fn turned(orientation: u8, turns: u8, w: f64, h: f64) -> (Mat, (f64, f64)) {
         (m, size) = (m.then(t), s);
     }
     (m, size)
+}
+
+/// `turned`, then flipped left to right.
+pub fn placed(orientation: u8, turns: u8, flip: bool, w: f64, h: f64) -> (Mat, (f64, f64)) {
+    let (m, s) = turned(orientation, turns, w, h);
+    (if flip { m.then(upright(2, s.0, s.1).0) } else { m }, s)
 }
 
 pub const MOST_ZOOM: f64 = 32.0;

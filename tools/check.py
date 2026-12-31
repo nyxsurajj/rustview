@@ -1,7 +1,7 @@
 """Formats, broken files, GIF, copy, delete, files that change: python check.py <exe> <out folder>"""
 import os, shutil, sys, tempfile, time
 sys.argv = sys.argv[:3]
-from drive import V, N, HOME, END, exe, out
+from drive import V, u, N, HOME, END, exe, out
 from PIL import Image, ImageDraw, ImageGrab
 sys.path.insert(0, os.path.dirname(__file__)); from make_images import camera
 d = tempfile.mkdtemp(prefix="rustview-check-")
@@ -23,7 +23,7 @@ b = open(f"{d}/o1.jpg", "rb").read(); open(f"{d}/x1-cut.jpg", "wb").write(b[:len
 import subprocess; subprocess.run([os.path.join(os.path.dirname(exe), "examples", "inspect.exe"), "--p3", d + "/p3.icc"], check=True); icc = open(d + "/p3.icc", "rb").read(); os.remove(d + "/p3.icc")
 p3 = Image.new("RGB", (900, 600), (239, 136, 52))
 save(p3, "r1.jpg", icc_profile=icc, quality=100); save(p3, "r2.png", icc_profile=icc); save(p3, "r3.tif", icc_profile=icc); save(p3, "r4.jpg", quality=100); save(p3, "r5.webp", icc_profile=icc, quality=100)
-v = V(d + "\\o1.jpg"); n = len(os.listdir(d)); names = sorted(os.listdir(d)); bad = []
+v = V(d + "\\o1.jpg"); scale = u.GetDpiForWindow(v.h) / 96; names = sorted(os.listdir(d)); bad = []
 for k, name in enumerate(names):
     if k: v.key(N, .22)
     i = v.grab(); s = v.title(); v.shot(name)
@@ -33,7 +33,7 @@ for k, name in enumerate(names):
         c = i.getpixel((i.width // 2, i.height // 2)); want = (239, 136, 52) if name == "r4.jpg" else (255, 128, 0)
         if max(abs(a - b) for a, b in zip(c, want)) > 8: bad.append(("colour", name, c))
     if name[0] == "o":
-        w, h = i.size; z = min(w / 1200, h / 800, 1); at = lambda x, y: i.getpixel((int((w - 1200 * z) / 2 + x * z), int((h - 800 * z) / 2 + y * z)))
+        w, h = i.size; t, b = 48 * scale, 40 * scale; h -= t + b; z = min(w / 1200, h / 800, 1); at = lambda x, y: i.getpixel((int((w - 1200 * z) / 2 + x * z), int(t + (h - 800 * z) / 2 + y * z)))
         if not (at(60, 60)[0] > 200 and at(60, 60)[1] < 60 and at(600, 200)[1] > 120 and at(600, 780)[2] > 120): bad.append(("orientation", name))
 colours = set(); v.key(HOME, .2)
 for _ in range(names.index("q2.gif")): v.key(N, .08)

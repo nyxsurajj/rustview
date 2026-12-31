@@ -1,6 +1,6 @@
 //! Direct3D and Direct2D. Workers turn decoded pixels straight into textures, so the window's thread only has to draw them.
-use crate::{decode::Img, trace, view::Mat};
-use std::{cell::RefCell, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}};
+use crate::{bars::R, decode::Img, trace, view::Mat};
+use std::{cell::RefCell, collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}};
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HMODULE, HWND},
@@ -111,7 +111,8 @@ pub struct Surface {
     target: bool,
     /// The bitmaps of the picture drawn last.
     shown: RefCell<Option<(Arc<Picture>, Vec<ID2D1Bitmap1>)>>,
-    text: Option<(IDWriteTextFormat, ID2D1SolidColorBrush)>,
+    text: Option<Text>,
+    thumbs: RefCell<HashMap<usize, (Arc<Picture>, ID2D1Bitmap1)>>,
 }
 
 pub const BACKGROUND: D2D1_COLOR_F = D2D1_COLOR_F { r: 22.0 / 255.0, g: 22.0 / 255.0, b: 24.0 / 255.0, a: 1.0 };
@@ -131,8 +132,7 @@ impl Surface {
             let _ = f.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let ctx = g.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             ctx.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
-            ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED); // no seams between tiles
-            Ok(Surface { swap, ctx, size, target: false, shown: RefCell::new(None), text: None })
+            Ok(Surface { swap, ctx, size, target: false, shown: RefCell::new(None), text: None, thumbs: RefCell::default() })
         }
     }
 
@@ -154,8 +154,8 @@ impl Surface {
         unsafe { self.ctx.CreateBitmapFromDxgiSurface(s, Some(&p)) }
     }
 
-    /// Draws `pic` by `m` (stored pixels of the full picture to the window), or `note`, and shows it at the next refresh of the screen.
-    pub fn draw(&mut self, pic: Option<(&Arc<Picture>, Mat)>, note: &str) -> Result<()> {
+    /// Draws the scene and shows it at the next refresh of the screen.
+    pub fn draw(&mut self, scene: Scene) -> Result<()> {
         unsafe {
             if !self.target {
                 let back: IDXGISurface = self.swap.GetBuffer(0)?;
@@ -165,12 +165,15 @@ impl Surface {
             self.ctx.BeginDraw();
             self.ctx.SetTransform(&Matrix3x2::identity());
             self.ctx.Clear(Some(&BACKGROUND));
-            if let Some((p, m)) = pic {
+            let area = rect(scene.area);
+            if let Some((p, m)) = scene.pic {
                 let mut shown = self.shown.borrow_mut();
                 if !shown.as_ref().is_some_and(|(s, _)| Arc::ptr_eq(s, p)) {
                     let bitmaps = p.tiles.iter().map(|t| self.bitmap(&t.tex.cast()?, D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED)).collect::<Result<_>>()?;
                     *shown = Some((p.clone(), bitmaps));
                 }
+                self.ctx.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+                self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED); // no seams between tiles
                 let m = Mat::scale(p.full.0 as f64 / p.w as f64, p.full.1 as f64 / p.h as f64).then(m);
                 self.ctx.SetTransform(&Matrix3x2 { M11: m.a as f32, M12: m.b as f32, M21: m.c as f32, M22: m.d as f32, M31: m.e as f32, M32: m.f as f32 });
                 let zoom = (m.a * m.a + m.b * m.b).sqrt();
@@ -179,32 +182,141 @@ impl Surface {
                 for (t, b) in p.tiles.iter().zip(shown.as_ref().map_or(&[][..], |s| &s.1)) {
                     let s = b.GetPixelSize();
                     let (x, y) = (t.x as f32, t.y as f32);
+                    if let Some(c) = scene.colours {
+                        let e = self.ctx.CreateEffect(&CLSID_D2D1ColorMatrix)?;
+                        e.SetInput(0, b, false);
+                        // columns are the results, rows what they are made of
+                        let mut v = [0f32; 20];
+                        for (o, row) in c.iter().enumerate() { for i in 0..3 { v[i * 4 + o] = row[i] } v[16 + o] = row[3] }
+                        v[15] = 1.0;
+                        e.SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32, D2D1_PROPERTY_TYPE_MATRIX_5X4, std::slice::from_raw_parts(v.as_ptr().cast(), 80))?;
+                        e.SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes())?;
+                        self.ctx.DrawImage(&e.GetOutput()?, Some(&windows_numerics::Vector2 { X: x, Y: y }), None, how, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                        continue;
+                    }
                     let r = D2D_RECT_F { left: x, top: y, right: x + s.width as f32, bottom: y + s.height as f32 };
                     self.ctx.DrawBitmap(b, Some(&r), 1.0, how, None, None);
                 }
+                self.ctx.SetTransform(&Matrix3x2::identity());
+                self.ctx.PopAxisAlignedClip();
             } else {
                 *self.shown.borrow_mut() = None;
-                if !note.is_empty() { self.note(note)? }
             }
+            self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if self.text.is_none() { self.text = Some(Text::new(&self.ctx)?) }
+            if let Some(text) = &self.text { (scene.over)(&Painter { s: self, t: text }) }
             self.ctx.EndDraw(None, None)?;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
     }
+}
 
-    unsafe fn note(&mut self, note: &str) -> Result<()> {
+pub struct Scene<'a> {
+    /// The picture and where its stored pixels go in the window.
+    pub pic: Option<(&'a Arc<Picture>, Mat)>,
+    pub area: R,
+    pub colours: Option<[[f32; 4]; 3]>,
+    /// Drawn over it: the bars.
+    pub over: &'a dyn Fn(&Painter),
+}
+
+fn rect(r: R) -> D2D_RECT_F { D2D_RECT_F { left: r.x as f32, top: r.y as f32, right: (r.x + r.w) as f32, bottom: (r.y + r.h) as f32 } }
+
+struct Text {
+    f: IDWriteFactory,
+    brush: ID2D1SolidColorBrush,
+    icons: IDWriteFontCollection,
+    formats: RefCell<HashMap<(u32, u8), IDWriteTextFormat>>,
+}
+
+impl Text {
+    fn new(ctx: &ID2D1DeviceContext) -> Result<Text> {
         unsafe {
-            if self.text.is_none() {
-                let f: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-                let t = f.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0, w!("en-us"))?;
-                t.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                self.text = Some((t, self.ctx.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.62, g: 0.62, b: 0.64, a: 1.0 }, None)?));
-            }
-            let Some((t, brush)) = &self.text else { return Ok(()) };
-            let text: Vec<u16> = note.encode_utf16().collect();
-            let r = D2D_RECT_F { left: 20.0, top: 0.0, right: self.size.0 as f32 - 20.0, bottom: self.size.1 as f32 };
-            self.ctx.DrawText(&text, t, &r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            Ok(())
+            let f: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            // the icons are a font inside the program
+            static ICONS: &[u8] = include_bytes!("../assets/fonts/phosphor-subset.ttf");
+            let f5: IDWriteFactory5 = f.cast()?;
+            let loader = f5.CreateInMemoryFontFileLoader()?;
+            f5.RegisterFontFileLoader(&loader)?;
+            let set = f5.CreateFontSetBuilder()?;
+            set.AddFontFile(&loader.CreateInMemoryFontFileReference(&f5, ICONS.as_ptr().cast(), ICONS.len() as u32, None)?)?;
+            let icons = f5.CreateFontCollectionFromFontSet(&set.CreateFontSet()?)?.cast()?;
+            Ok(Text { f, brush: ctx.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?, icons, formats: RefCell::default() })
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align { Left, Centre, Right, Lines }
+
+/// Draws in pixels of the window. Colours are 0xAARRGGBB. What cannot be drawn is left out.
+pub struct Painter<'a> { s: &'a Surface, t: &'a Text }
+
+impl Painter<'_> {
+    fn brush(&self, c: u32) -> &ID2D1SolidColorBrush {
+        let p = |n: u32| (c >> n & 255) as f32 / 255.0;
+        unsafe { self.t.brush.SetColor(&D2D1_COLOR_F { r: p(16), g: p(8), b: p(0), a: p(24) }) };
+        &self.t.brush
+    }
+    pub fn fill(&self, r: R, round: f64, c: u32) {
+        let r = D2D1_ROUNDED_RECT { rect: rect(r), radiusX: round as f32, radiusY: round as f32 };
+        unsafe { self.s.ctx.FillRoundedRectangle(&r, self.brush(c)) }
+    }
+    pub fn frame(&self, r: R, round: f64, width: f64, c: u32) {
+        let r = D2D1_ROUNDED_RECT { rect: rect(r.inset(width / 2.0)), radiusX: round as f32, radiusY: round as f32 };
+        unsafe { self.s.ctx.DrawRoundedRectangle(&r, self.brush(c), width as f32, None) }
+    }
+    pub fn icon(&self, i: char, r: R, size: f64, c: u32) { self.write(&i.to_string(), r, size, Align::Centre, c, true) }
+    pub fn text(&self, s: &str, r: R, size: f64, a: Align, c: u32) { self.write(s, r, size, a, c, false) }
+
+    fn format(&self, size: f64, a: Align, icon: bool) -> Result<IDWriteTextFormat> {
+        let key = ((size * 10.0) as u32, a as u8 + if icon { 8 } else { 0 });
+        if let Some(f) = self.t.formats.borrow().get(&key) { return Ok(f.clone()) }
+        unsafe {
+            let t = self.t.f.CreateTextFormat(if icon { w!("Phosphor") } else { w!("Segoe UI") }, icon.then_some(&self.t.icons), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size as f32, w!("en-us"))?;
+            t.SetTextAlignment(match a { Align::Centre => DWRITE_TEXT_ALIGNMENT_CENTER, Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING, _ => DWRITE_TEXT_ALIGNMENT_LEADING })?;
+            if a == Align::Lines { t.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? } else {
+                t.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                t.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                if !icon { t.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &self.t.f.CreateEllipsisTrimmingSign(&t)?)? }
+            }
+            self.t.formats.borrow_mut().insert(key, t.clone());
+            Ok(t)
+        }
+    }
+    fn write(&self, s: &str, r: R, size: f64, a: Align, c: u32, icon: bool) {
+        let Ok(f) = self.format(size, a, icon) else { return };
+        let s: Vec<u16> = s.encode_utf16().collect();
+        unsafe { self.s.ctx.DrawText(&s, &f, &rect(r), self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL) }
+    }
+    /// Width and height `s` takes, in lines no longer than `most`.
+    pub fn measure(&self, s: &str, size: f64, a: Align, most: f64) -> (f64, f64) {
+        let get = || -> Result<(f64, f64)> { unsafe {
+            let l = self.t.f.CreateTextLayout(&s.encode_utf16().collect::<Vec<_>>(), &self.format(size, a, false)?, most as f32, 10_000.0)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            Ok((m.width as f64, m.height as f64))
+        } };
+        get().unwrap_or((most, size * 1.4))
+    }
+    /// The middle of a small picture, filling `r`.
+    pub fn thumb(&self, p: &Arc<Picture>, r: R) {
+        let mut all = self.s.thumbs.borrow_mut();
+        if all.len() > 600 { all.clear() }
+        let key = Arc::as_ptr(p) as usize;
+        if !all.get(&key).is_some_and(|(q, _)| Arc::ptr_eq(p, q)) {
+            let Some(Ok(b)) = p.tiles.first().map(|t| t.tex.cast().and_then(|s| self.s.bitmap(&s, D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED))) else { return };
+            all.insert(key, (p.clone(), b));
+        }
+        let Some((_, b)) = all.get(&key) else { return };
+        let (w, h) = (p.w as f64, p.h as f64);
+        let side = w.min(h);
+        let from = rect(R::new((w - side) / 2.0, (h - side) / 2.0, side, side));
+        unsafe { self.s.ctx.DrawBitmap(b, Some(&rect(r)), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&from), None) }
+    }
+    pub fn clip(&self, r: R, f: impl FnOnce()) {
+        unsafe { self.s.ctx.PushAxisAlignedClip(&rect(r), D2D1_ANTIALIAS_MODE_ALIASED) };
+        f();
+        unsafe { self.s.ctx.PopAxisAlignedClip() }
     }
 }

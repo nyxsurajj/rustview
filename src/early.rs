@@ -60,14 +60,21 @@ pub fn shrink(i: &Img, full: Option<(u32, u32)>, win: (u32, u32)) -> Early {
 }
 
 impl Early {
-    pub fn draw(&self, hwnd: HWND, win: (f64, f64)) {
-        let (z, x, y) = view::View::default().place(self.full, win);
+    /// In `area`; the bars around it get their colour, their buttons come with the graphics card.
+    pub fn draw(&self, hwnd: HWND, area: crate::bars::R, win: (f64, f64)) {
+        let (z, x, y) = view::View::default().place(self.full, (area.w, area.h));
+        let (x, y) = (x + area.x, y + area.y);
         let (w, h) = ((self.full.0 * z).round() as i32, (self.full.1 * z).round() as i32);
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: self.w as i32, biHeight: -(self.h as i32), biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default()
         };
         unsafe {
             let dc = GetDC(Some(hwnd));
+            let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0020_2020));
+            for r in [(0.0, 0.0, win.0, area.y), (0.0, area.y + area.h, win.0, win.1), (area.x + area.w, area.y, win.0, area.y + area.h)] {
+                FillRect(dc, &windows::Win32::Foundation::RECT { left: r.0 as i32, top: r.1 as i32, right: r.2 as i32, bottom: r.3 as i32 }, brush);
+            }
+            let _ = DeleteObject(brush.into());
             SetStretchBltMode(dc, HALFTONE);
             let _ = SetBrushOrgEx(dc, 0, 0, None);
             StretchDIBits(dc, x.round() as i32, y.round() as i32, w, h, 0, 0, self.w as i32, self.h as i32, Some(self.px.as_ptr().cast()), &bi, DIB_RGB_COLORS, SRCCOPY);

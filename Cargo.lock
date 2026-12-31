@@ -143,6 +143,7 @@ dependencies = [
  "embed-resource",
  "moxcms",
  "windows",
+ "windows-collections",
  "windows-numerics",
  "zune-core",
  "zune-jpeg",

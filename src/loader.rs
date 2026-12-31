@@ -63,7 +63,7 @@ pub fn attach(hwnd: HWND) {
     tell();
 }
 
-fn tell() {
+pub fn tell() {
     let h = WINDOW.load(Relaxed);
     if h != 0 {
         let _ = unsafe { PostMessageW(Some(HWND(h as _)), WM_LOADED, WPARAM(0), LPARAM(0)) };

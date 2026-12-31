@@ -1,12 +1,16 @@
 //! A fast image viewer for Windows. Parts are derived from WinRust's photoview and from rustyfiles: see THIRD-PARTY-NOTICES.md.
 pub mod album;
 pub mod anim;
+pub mod bars;
 pub mod color;
 pub mod decode;
 pub mod early;
+pub mod edit;
 pub mod gpu;
 pub mod loader;
 pub mod preview;
+pub mod thumbs;
+pub mod tools;
 pub mod trace;
 pub mod ui;
 pub mod view;

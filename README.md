@@ -13,12 +13,15 @@ A fast, native image viewer for Windows 10 and 11. (Working name: it is set in `
 | F, 0 / 1 / double click | fit / 100 % / switch between them |
 | R / Shift+R | rotate (on screen only; the file is not changed) |
 | F11, Enter / F5 | full screen / slide show |
+| E ; Ctrl+S | edit: crop, turn, flip, brightness, contrast, saturation, warmth ; save as a new file |
+| I / B / T | details / strip of the folder's pictures / find text in the picture (Windows' own recognition, on this PC) |
+| Ctrl+P | print |
 | Ctrl+C / Del | copy / move to the Recycle Bin |
-| Esc | leave full screen, close |
+| Esc | leave editing or full screen, close |
 
 JPEG, PNG, GIF, BMP, TIFF, ICO, JPEG XR and DDS work on every Windows. WebP, HEIC, AVIF and undeveloped RAW need the codec from the Microsoft Store; RAW files with an embedded full-size JPEG need none.
 Colour profiles in files are converted to sRGB (the profile of the monitor is not used).
-Not there yet: SVG, PSD, JPEG XL, printing.
+Not there yet: SVG, PSD, JPEG XL.
 
 ## Development
 
@@ -26,6 +29,7 @@ Not there yet: SVG, PSD, JPEG XL, printing.
     cargo build --release                 (--profile quick builds faster)
     python tools/make_images.py bench-images
     bash tools/bench.sh 5 <other viewer.exe> bench-images/12mp/12mp.jpg
+    cd tools && python check_bars.py ../target/release/rustview.exe <folder for screenshots>
     cd tools && python check.py ../target/release/rustview.exe <folder for screenshots>
 
 Code from other projects: see THIRD-PARTY-NOTICES.md.
