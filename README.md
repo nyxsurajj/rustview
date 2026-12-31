@@ -43,6 +43,7 @@ While a video is shown:
 
 ## What needs what
 
+Windows 11 or 10, 64 bit. So far it was only tried on Windows 11.
 JPEG, PNG, AVIF, JPEG XL, GIF, BMP, TIFF, ICO, JPEG XR and DDS work on every Windows. WebP, HEIC, AVIF made of tiles and undeveloped RAW need the codec from the Microsoft Store; RAW files with an embedded full-size JPEG need none.
 Videos are played by Windows itself, on the graphics card: what it has no codec for (some HEVC and AV1) needs one from the Store.
 Colour profiles in files are converted to sRGB; the profile of the monitor is not used.
