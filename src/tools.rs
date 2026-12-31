@@ -49,7 +49,7 @@ pub fn print(path: &Path, turns: u8) -> Result<()> {
         let dir = std::env::temp_dir().join(APP_NAME);
         std::fs::create_dir_all(&dir)?;
         let to = dir.join(path.file_stem().unwrap_or_default()).with_extension("jpg");
-        edit::save(path, &to, &Edit { turns, ..Default::default() }, None)?;
+        edit::save(path, &to, &Edit { turns, ..Default::default() }, None, None)?;
         to
     };
     let (file, class) = (wide(&file), wide("SystemFileAssociations\\image"));

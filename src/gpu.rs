@@ -194,6 +194,7 @@ impl Surface {
                     *shown = Some((p.clone(), bitmaps));
                 }
                 self.ctx.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+                if let Some(r) = scene.check { self.squares(r)? }
                 self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED); // no seams between tiles
                 let m = Mat::scale(p.full.0 as f64 / p.w as f64, p.full.1 as f64 / p.h as f64).then(m);
                 self.ctx.SetTransform(&Matrix3x2 { M11: m.a as f32, M12: m.b as f32, M21: m.c as f32, M22: m.d as f32, M31: m.e as f32, M32: m.f as f32 });
@@ -232,11 +233,30 @@ impl Surface {
     }
 }
 
+impl Surface {
+    unsafe fn squares(&self, r: R) -> Result<()> {
+        unsafe {
+            const LIGHT: [u8; 4] = [0x66, 0x66, 0x66, 0xFF];
+            const DARK: [u8; 4] = [0x48, 0x48, 0x48, 0xFF];
+            let px = [LIGHT, DARK, DARK, LIGHT].concat();
+            let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+            let b = self.ctx.CreateBitmap(D2D_SIZE_U { width: 2, height: 2 }, Some(px.as_ptr().cast()), 8, &p)?;
+            let how = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_WRAP, extendModeY: D2D1_EXTEND_MODE_WRAP, interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+            let brush = self.ctx.CreateBitmapBrush(&b, Some(&how), None)?;
+            brush.SetTransform(&Matrix3x2 { M11: 10.0, M12: 0.0, M21: 0.0, M22: 10.0, M31: r.x as f32, M32: r.y as f32 });
+            self.ctx.FillRectangle(&rect(r), &brush);
+            Ok(())
+        }
+    }
+}
+
 pub struct Scene<'a> {
     /// The picture and where its stored pixels go in the window.
     pub pic: Option<(&'a Arc<Picture>, Mat)>,
     pub area: R,
     pub colours: Option<[[f32; 4]; 3]>,
+    /// Where squares are drawn under it, so that one sees where it is clear.
+    pub check: Option<R>,
     /// Drawn over it: the bars.
     pub over: &'a dyn Fn(&Painter),
 }

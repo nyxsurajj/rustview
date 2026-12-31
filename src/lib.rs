@@ -1,4 +1,5 @@
 //! A fast image viewer for Windows. Parts are derived from WinRust's photoview and from rustyfiles: see THIRD-PARTY-NOTICES.md.
+pub mod ai;
 pub mod album;
 pub mod anim;
 pub mod bars;

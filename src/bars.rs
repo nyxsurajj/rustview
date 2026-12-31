@@ -5,7 +5,7 @@ pub enum Act {
     Close, Next, Prev, First, Last, Delete, Copy, CopyPath, Reveal, Background, ActualSize, Fit, Right, Left, Closer, Farther, FullScreen, Slides,
     Edit, Print, Share, Info, Text, Strip, More, OpenWith, ZoomMenu, FitOrActual,
     // while editing
-    SetLock, Resize,
+    SetLock, Resize, Smart,
     // for a video
     Play, Mute, Loop,
     Crop, FlipH, FlipV, Reset, Cancel, Save,
@@ -103,9 +103,9 @@ impl Input {
         let named = wide > 480.0;
         if !self.video { put(Act::Edit, x, ty, if named { 78.0 } else { 40.0 }, Some('\u{e3b4}'), if named { "Edit" } else { "" }, "Edit (E)");
         x += if named { 92.0 } else { 44.0 } * s; }
-        for (act, icon, tip) in [(Act::Right, '\u{e036}', "Rotate (R)"), (Act::Delete, '\u{e4a6}', "Move to the Recycle Bin (Del)"), (Act::Print, '\u{e3dc}', "Print (Ctrl+P)"),
+        for (act, icon, tip) in [(Act::Smart, '\u{e6a2}', "AI: remove the background, enlarge"), (Act::Right, '\u{e036}', "Rotate (R)"), (Act::Delete, '\u{e4a6}', "Move to the Recycle Bin (Del)"), (Act::Print, '\u{e3dc}', "Print (Ctrl+P)"),
             (Act::Share, '\u{ed52}', "Share"), (Act::More, '\u{e1fe}', "More")] {
-            if self.video && act == Act::Print { continue }
+            if self.video && matches!(act, Act::Print | Act::Smart) { continue }
             put(act, x, ty, 40.0, Some(icon), "", tip);
             x += 44.0 * s;
         }

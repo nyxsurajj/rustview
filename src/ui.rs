@@ -1,6 +1,6 @@
 //! The window: keys, mouse, menu, full screen, slide show.
 use crate::{
-    APP_NAME, album, anim, bars::{self, Act, Id, Input, Item, R}, decode, early::Early, edit::{self, Edit}, gpu::{self, Align, Painter, Picture, Scene, Surface},
+    APP_NAME, ai, album, anim, bars::{self, Act, Id, Input, Item, R}, decode, early::Early, edit::{self, Edit}, gpu::{self, Align, Painter, Picture, Scene, Surface},
     loader, thumbs, tools, trace, video::{self, Player}, view::{self, View}, wide,
 };
 use std::{
@@ -63,6 +63,9 @@ struct App {
     facts: Option<(PathBuf, Vec<(&'static str, String)>)>,
     kind: (String, String), // of the current file: "JPG", "2.7 MB"
     edit: Option<Edit>,
+    /// What is edited, when it is not the file itself: what the AI made of it.
+    base: Option<Arc<decode::Img>>,
+    busy: String, // what is being worked on, and how far it is
     lines: Option<Vec<tools::Line>>, // text found in the picture
     toast: String,
     video: Option<Player>,
@@ -144,8 +147,10 @@ fn work<T: Send + 'static>(hwnd: HWND, job: impl FnOnce() -> T + Send + 'static,
     let h = hwnd.0 as isize;
     std::thread::spawn(move || {
         decode::com_init();
-        let done = job();
-        let f: Later = Box::new(move |hwnd| then(hwnd, done));
+        let f: Later = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+            Ok(done) => Box::new(move |hwnd| then(hwnd, done)),
+            Err(_) => Box::new(|hwnd| { APP.with_borrow_mut(|a| a.busy.clear()); toast(hwnd, "That did not work") }),
+        };
         let ptr = Box::into_raw(Box::new(f));
         if unsafe { PostMessageW(Some(HWND(h as _)), WM_RUN, WPARAM(0), LPARAM(ptr as isize)) }.is_err() { drop(unsafe { Box::from_raw(ptr) }) }
     });
@@ -244,7 +249,7 @@ fn open(hwnd: HWND, path: PathBuf) {
     let dir = if folder { Some(path.clone()) } else { path.parent().map(Into::into) };
     let scan = APP.with_borrow_mut(|a| {
         a.files = if folder { Vec::new() } else { vec![path] };
-        (a.idx, a.listing, a.steps, a.back, a.edit) = (0, true, 0, false, None);
+        (a.idx, a.listing, a.steps, a.back, a.edit, a.base) = (0, true, 0, false, None, None);
         a.scan += 1;
         a.scan
     });
@@ -289,7 +294,8 @@ fn load(hwnd: HWND) {
         a.kind = a.path().map(|p| tools::kind_and_size(p)).unwrap_or_default();
         (a.path().cloned(), a.win.0.max(a.win.1).max(1000))
     });
-    let (before, turn) = APP.with_borrow_mut(|a| { a.turn += 1; a.pulled = None; (a.video.take(), a.turn) });
+    ai::JOB.fetch_add(1, Relaxed);
+    let (before, turn) = APP.with_borrow_mut(|a| { a.turn += 1; a.pulled = None; a.busy.clear(); (a.video.take(), a.turn) });
     if let Some(v) = before { std::thread::spawn(move || drop(v)); } // it takes a moment to stop
     match &path {
         Some(p) if video::is_video(p) => { loader::rest(); play(hwnd, p, turn) }
@@ -339,7 +345,7 @@ fn played(hwnd: HWND, turn: u32, event: u32) {
         // the video before, or the picture, stays until the first frame is there
         let first = APP.with_borrow_mut(|a| {
             let Some(p) = a.video.as_mut().and_then(|v| v.frame()) else { return false };
-            (a.view, a.turns, a.drag, a.edit, a.lines) = (View::default(), 0, None, None, None);
+            (a.view, a.turns, a.drag, a.edit, a.base, a.lines) = (View::default(), 0, None, None, None, None);
             a.note.clear();
             (a.pic, a.shown, a.early) = (Some(p), a.path().cloned(), None);
             true
@@ -398,11 +404,12 @@ fn arrived(hwnd: HWND) {
     start_graphics(hwnd);
     let whole = APP.with_borrow_mut(|a| {
         let same = a.shown.as_ref() == Some(&path);
+        if same && a.base.is_some() { return false } // something made of it is on screen
         match got {
             Ok(p) => {
                 if same && a.pic.as_ref().is_some_and(|old| Arc::ptr_eq(old, &p) || (p.preview && !old.preview)) { return false }
                 if !same {
-                    (a.view, a.turns, a.drag, a.edit, a.lines) = (View::default(), 0, None, None, None);
+                    (a.view, a.turns, a.drag, a.edit, a.base, a.lines) = (View::default(), 0, None, None, None, None);
                 } else if let (Some(z), Some(old)) = (a.view.zoom, &a.pic) {
                     // from the preview to the picture: the same place at the same size on screen
                     a.view.zoom = Some(z * old.full.0 as f64 / p.full.0 as f64);
@@ -532,7 +539,7 @@ fn paint(hwnd: HWND) {
         });
         let app = &*a;
         let r = s.resize(a.win).and_then(|()| s.draw(Scene {
-            pic: place.as_ref().map(|(p, m)| (p, *m)), area: b.area(), colours: a.edit.and_then(|e| edit::matrix(e.adjust)), over: &|p| draw_over(p, app, &b),
+            pic: place.as_ref().map(|(p, m)| (p, *m)), area: b.area(), colours: a.edit.and_then(|e| edit::matrix(e.adjust)), check: a.base.as_ref().and(a.place()).map(|p| p.1), over: &|p| draw_over(p, app, &b),
         }));
         a.surface = Some(s);
         if trace::on() && let Some((p, _)) = &place && r.is_ok() {
@@ -584,12 +591,13 @@ fn draw_over(p: &Painter, a: &App, b: &Input) {
             });
         }
     }
-    if !a.toast.is_empty() {
-        let (w, _) = p.measure(&a.toast, 14.0 * s, Align::Centre, area.w - 80.0 * s);
+    let words = if a.toast.is_empty() { &a.busy } else { &a.toast };
+    if !words.is_empty() {
+        let (w, _) = p.measure(words, 14.0 * s, Align::Centre, area.w - 80.0 * s);
         let r = R::new(area.x + (area.w - w) / 2.0 - 18.0 * s, area.y + area.h - 60.0 * s, w + 36.0 * s, 40.0 * s);
         p.fill(r, 8.0 * s, 0xE628_2828);
         p.frame(r, 8.0 * s, s, 0x30FF_FFFF);
-        p.text(&a.toast, r, 14.0 * s, Align::Centre, TEXT);
+        p.text(words, r, 14.0 * s, Align::Centre, TEXT);
     }
     if b.hidden {
         let r = b.bottom();
@@ -855,6 +863,7 @@ fn act(hwnd: HWND, what: Act) {
             Act::Reset => edit(&|e| *e = Edit { cropping: e.cropping, ..Default::default() }),
             Act::Close | Act::Cancel | Act::Edit => leave_edit(hwnd),
             Act::Save => save(hwnd),
+            Act::Copy => copy_edited(hwnd),
             Act::Closer => zoom(1.25),
             Act::Farther => zoom(0.8),
             Act::Fit => change(&|a| a.view = View::default()),
@@ -892,6 +901,7 @@ fn act(hwnd: HWND, what: Act) {
             remember();
         }
         Act::More => more(hwnd),
+        Act::Smart => smart(hwnd),
         Act::OpenWith => open_with(hwnd),
         Act::ZoomMenu => zoom_menu(hwnd),
         Act::Text => find_text(hwnd),
@@ -905,7 +915,7 @@ fn act(hwnd: HWND, what: Act) {
         Act::Save => {
             let Some((p, turns)) = path.zip(APP.with_borrow(|a| Some(a.turns))) else { return };
             com();
-            if let Some(to) = tools::ask_where(hwnd, &p, "", turns == 0) { save_as(hwnd, p, to, Edit { turns, ..Default::default() }, None) }
+            if let Some(to) = tools::ask_where(hwnd, &p, "", turns == 0) { save_as(hwnd, p, to, Edit { turns, ..Default::default() }, None, None) }
         }
         Act::Resize => {
             if !path.as_ref().is_some_and(|p| tools::editable(p)) { return toast(hwnd, "Animations cannot be resized here") }
@@ -934,7 +944,7 @@ fn act(hwnd: HWND, what: Act) {
 
 /// What cannot be done with a video.
 fn for_pictures(what: Act) -> bool {
-    matches!(what, Act::Edit | Act::Resize | Act::Text | Act::Print | Act::Background | Act::SetLock)
+    matches!(what, Act::Edit | Act::Smart | Act::Resize | Act::Text | Act::Print | Act::Background | Act::SetLock)
 }
 
 /// Keys that mean something else while a video is shown.
@@ -958,29 +968,105 @@ fn video_key(vk: u16, ctrl: bool, other: bool) -> Option<Play> {
 }
 
 fn leave_edit(hwnd: HWND) {
-    let changed = APP.with_borrow(|a| a.edit.is_some_and(|e| Edit { turns: (e.turns + 4 - a.turns) % 4, ..e }.changed()));
+    let changed = APP.with_borrow(|a| a.base.is_some() || a.edit.is_some_and(|e| Edit { turns: (e.turns + 4 - a.turns) % 4, ..e }.changed()));
     if changed && unsafe { MessageBoxW(Some(hwnd), w!("Leave without saving your changes?"), PCWSTR(wide(APP_NAME).as_ptr()), MB_OKCANCEL | MB_ICONQUESTION) } != IDOK { return }
-    APP.with_borrow_mut(|a| (a.edit, a.view) = (None, View::default()));
+    let made = APP.with_borrow_mut(|a| { (a.edit, a.view) = (None, View::default()); a.base.take().is_some() });
+    if made { load(hwnd) } // the file itself is shown again
     title(hwnd);
     redraw(hwnd);
 }
 
-fn save(hwnd: HWND) {
-    let Some((from, e)) = APP.with_borrow(|a| a.path().cloned().zip(a.edit)) else { return };
-    com();
-    let Some(to) = tools::ask_where(hwnd, &from, " edited", false) else { return };
-    save_as(hwnd, from, to, e, None);
+/// What the AI can do with a picture.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool { CutOut, Larger(usize) }
+
+fn smart(hwnd: HWND) {
+    let items = [Some("Remove background".to_string()), None, Some("Enlarge 2×".into()), Some("Enlarge 4×".into())];
+    let Some(n) = choose(hwnd, Act::Smart, &items, None) else { return };
+    think(hwnd, match n { 0 => Tool::CutOut, 2 => Tool::Larger(2), _ => Tool::Larger(4) });
 }
 
-fn save_as(hwnd: HWND, from: PathBuf, to: PathBuf, e: Edit, size: Option<(u32, u32)>) {
+fn think(hwnd: HWND, tool: Tool) {
+    let Some((path, turns)) = APP.with_borrow(|a| a.path().filter(|p| a.shown.as_ref() == Some(*p) && a.pic.is_some()).map(|p| (p.clone(), a.turns))) else { return };
+    if !tools::editable(&path) { return toast(hwnd, "Animations cannot be edited here") }
+    let fetch = tool == Tool::CutOut && !ai::ready();
+    if fetch {
+        let q = w!("Removing backgrounds needs a model of 170 MB. Fetch it now, once, from github.com?\n\nYour pictures stay on this computer: only the model is downloaded.");
+        if unsafe { MessageBoxW(Some(hwnd), q, PCWSTR(wide(APP_NAME).as_ptr()), MB_OKCANCEL | MB_ICONQUESTION) } != IDOK { return }
+    }
+    let job = ai::JOB.fetch_add(1, Relaxed) + 1;
+    let h = hwnd.0 as isize;
+    // how far it is, for the window; and whether anybody still waits
+    let said = move |what: &'static str| {
+        let last = std::sync::atomic::AtomicU32::new(u32::MAX);
+        move |p: u32| {
+            if ai::JOB.load(Relaxed) != job { return false }
+            if last.swap(p, Relaxed) != p {
+                let f: Later = Box::new(move |hwnd| if ai::JOB.load(Relaxed) == job { APP.with_borrow_mut(|a| a.busy = format!("{what} {p} %")); redraw(hwnd) });
+                let ptr = Box::into_raw(Box::new(f));
+                if unsafe { PostMessageW(Some(HWND(h as _)), WM_RUN, WPARAM(0), LPARAM(ptr as isize)) }.is_err() { drop(unsafe { Box::from_raw(ptr) }) }
+            }
+            true
+        }
+    };
+    work(hwnd, move || -> std::result::Result<(decode::Img, Picture), String> {
+        if fetch { ai::download(&said("Fetching the model…"))? }
+        let img = decode::whole(&path, decode::MAX_PIXELS).map_err(|e| e.message())?;
+        let made = match tool {
+            Tool::CutOut => ai::cut_out(&img, turns, &said("Removing the background…"))?,
+            Tool::Larger(by) => ai::enlarge(&img, turns, by, &said("Enlarging…"))?,
+        };
+        let pic = Picture::upload(&made, None).map_err(|e| e.message())?;
+        Ok((made, pic))
+    }, move |hwnd, r| {
+        if ai::JOB.load(Relaxed) != job { return }
+        APP.with_borrow_mut(|a| a.busy.clear());
+        match r {
+            Ok((made, pic)) => {
+                if APP.with_borrow(|a| a.windowed.is_some()) { full_screen(hwnd) }
+                APP.with_borrow_mut(|a| (a.base, a.pic, a.turns, a.edit, a.view, a.lines, a.drag) = (Some(Arc::new(made)), Some(Arc::new(pic)), 0, Some(Edit::default()), View::default(), None, None));
+                toast(hwnd, "Save it, or copy it with Ctrl+C");
+                title(hwnd);
+            }
+            Err(e) if e.is_empty() => redraw(hwnd),
+            Err(e) => toast(hwnd, e),
+        }
+    });
+}
+
+/// The picture as it is edited, for whoever pastes. As a PNG too: there what is clear stays clear.
+fn copy_edited(hwnd: HWND) {
+    let Some((path, e, base)) = APP.with_borrow(|a| Some((a.path()?.clone(), a.edit?, a.base.clone()))) else { return };
+    work(hwnd, move || {
+        let mut i = match base { Some(b) => edit::render(&b, &e), None => edit::render(&decode::whole(&path, decode::MAX_PIXELS).ok()?, &e) };
+        let png = edit::png(&i).ok()?;
+        crate::color::premultiply(&mut i.bgra);
+        Some((png, dib(&i, 0)))
+    }, |hwnd, r| match r {
+        Some((png, dib)) => { clip(hwnd, vec![(unsafe { RegisterClipboardFormatW(w!("PNG")) }, png), (CF_DIB.0 as u32, dib)]); toast(hwnd, "Copied") }
+        None => toast(hwnd, "Not copied"),
+    });
+}
+
+fn save(hwnd: HWND) {
+    let Some((from, e, base)) = APP.with_borrow(|a| Some((a.path()?.clone(), a.edit?, a.base.clone()))) else { return };
+    com();
+    // only a PNG keeps what is clear
+    let clear = base.as_ref().is_some_and(|b| b.bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 255));
+    let like = if clear { from.with_extension("png") } else { from.clone() };
+    let Some(to) = tools::ask_where(hwnd, &like, if clear { " cut out" } else if base.is_some() { " enlarged" } else { " edited" }, false) else { return };
+    save_as(hwnd, from, to, e, None, base);
+}
+
+fn save_as(hwnd: HWND, from: PathBuf, to: PathBuf, e: Edit, size: Option<(u32, u32)>, base: Option<Arc<decode::Img>>) {
     toast(hwnd, "Saving…");
-    work(hwnd, move || { let r = edit::save(&from, &to, &e, size); (from, to, r) }, |hwnd, (from, to, r)| match r {
+    work(hwnd, move || { let r = edit::save(&from, &to, &e, size, base.as_deref()); (from, to, r) }, |hwnd, (from, to, r)| match r {
         Ok(()) => {
             thumbs::forget(Some(&to));
             let beside = from.parent() == to.parent();
-            APP.with_borrow_mut(|a| (a.edit, a.view, a.turns, a.facts) = (None, View::default(), 0, None));
+            APP.with_borrow_mut(|a| (a.edit, a.base, a.view, a.turns, a.facts) = (None, None, View::default(), 0, None));
             toast(hwnd, format!("Saved as {}", to.file_name().unwrap_or_default().to_string_lossy()));
-            if beside { open(hwnd, to) } else { title(hwnd) }
+            if beside { open(hwnd, to) } else { load(hwnd) }
         }
         Err(e) => toast(hwnd, format!("Not saved: {}", e.message())),
     });
@@ -1323,7 +1409,7 @@ fn answer(hwnd: HWND, id: bars::Ask) {
     com();
     let Some(to) = tools::ask_where(hwnd, &from, &format!(" {}x{}", size.0, size.1), false) else { return };
     APP.with_borrow_mut(|a| a.resize = None);
-    save_as(hwnd, from, to, Edit { turns, ..Default::default() }, Some(size));
+    save_as(hwnd, from, to, Edit { turns, ..Default::default() }, Some(size), None);
 }
 
 fn com() {
@@ -1542,14 +1628,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             // for the checks: saves the edit under the usual name without asking; only with the trace on
             m if m == WM_APP + 20 && trace::on() => {
-                if let Some((from, e)) = APP.with_borrow(|a| a.path().cloned().zip(a.edit)) {
-                    let to = from.with_file_name(format!("{} edited.jpg", from.file_stem().unwrap_or_default().to_string_lossy()));
-                    if !to.exists() { save_as(hwnd, from, to, e, None) }
+                if let Some((from, e, base)) = APP.with_borrow(|a| Some((a.path()?.clone(), a.edit?, a.base.clone()))) {
+                    let to = from.with_file_name(format!("{} edited.{}", from.file_stem().unwrap_or_default().to_string_lossy(), if base.is_some() { "png" } else { "jpg" }));
+                    if !to.exists() { save_as(hwnd, from, to, e, None, base) }
                 } else if let Some((from, size)) = APP.with_borrow_mut(|a| a.path().cloned().zip(a.resize.take().and_then(|q| q.size()))) {
                     let to = from.with_file_name(format!("{} resized.jpg", from.file_stem().unwrap_or_default().to_string_lossy()));
-                    if !to.exists() { save_as(hwnd, from, to, Edit::default(), Some(size)) }
+                    if !to.exists() { save_as(hwnd, from, to, Edit::default(), Some(size), None) }
                 }
             }
+            m if m == WM_APP + 21 && trace::on() => think(hwnd, match wp.0 { 0 => Tool::CutOut, n => Tool::Larger(n) }),
             WM_MOUSELEAVE => {
                 APP.with_borrow_mut(|a| (a.hover, a.tip, a.mouse) = (None, false, (-1.0, -1.0)));
                 redraw();

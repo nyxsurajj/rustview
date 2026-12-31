@@ -32,6 +32,7 @@ While a video is shown:
 JPEG, PNG, AVIF, JPEG XL, GIF, BMP, TIFF, ICO, JPEG XR and DDS work on every Windows. WebP, HEIC, AVIF made of tiles and undeveloped RAW need the codec from the Microsoft Store; RAW files with an embedded full-size JPEG need none.
 Colour profiles in files are converted to sRGB (the profile of the monitor is not used).
 Videos (MP4, MOV, MKV, WebM, AVI, WMV and others) are played by Windows itself, on the graphics card: what it has no codec for (some HEVC and AV1) needs one from the Store.
+The ✦ button removes the background of a picture or enlarges it two or four times. Both run on this computer, in the machine learning engine that is a part of Windows. The model for backgrounds (170 MB) is fetched once, after asking.
 Not there yet: SVG, PSD.
 
 ## Development
@@ -45,6 +46,7 @@ NASM has to be in the path (`winget install NASM.NASM`): the AVIF decoder is par
     bash tools/bench.sh 5 <other viewer.exe> bench-images/12mp/12mp.jpg
     cd tools && python check_bars.py ../target/release/rustview.exe <folder for screenshots>
     bash tools/make_videos.sh <folder> && cd tools && python check_video.py ../target/release/rustview.exe <folder for screenshots> <folder>
+    cd tools && python check_ai.py ../target/release/rustview.exe <folder for screenshots> <photo>
     cd tools && python check.py ../target/release/rustview.exe <folder for screenshots>
 
-Code from other projects: see THIRD-PARTY-NOTICES.md.
+Code and models from other projects: see THIRD-PARTY-NOTICES.md. Libraries: THIRD-PARTY-LICENSES.txt (`python tools/make_notices.py` after changing them).
