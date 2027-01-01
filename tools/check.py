@@ -1,7 +1,7 @@
 """Formats, broken files, GIF, copy, delete, files that change: python check.py <exe> <out folder>"""
 import os, shutil, sys, tempfile, time
 sys.argv = sys.argv[:3]
-from drive import V, u, N, HOME, END, exe, out
+from drive import V, u, N, HOME, END, exe, out, time
 from PIL import Image, ImageDraw, ImageGrab
 sys.path.insert(0, os.path.dirname(__file__)); from make_images import camera
 d = tempfile.mkdtemp(prefix="rustview-check-")
@@ -33,7 +33,7 @@ for k, name in enumerate(names):
         c = i.getpixel((i.width // 2, i.height // 2)); want = (239, 136, 52) if name == "r4.jpg" else (255, 128, 0)
         if max(abs(a - b) for a, b in zip(c, want)) > 8: bad.append(("colour", name, c))
     if name[0] == "o":
-        w, h = i.size; t, b = 48 * scale, 40 * scale; h -= t + b; z = min(w / 1200, h / 800, 1); at = lambda x, y: i.getpixel((int((w - 1200 * z) / 2 + x * z), int(t + (h - 800 * z) / 2 + y * z)))
+        w, h = i.size; t = 0; z = min(w / 1200, h / 800, 1); at = lambda x, y: i.getpixel((int((w - 1200 * z) / 2 + x * z), int(t + (h - 800 * z) / 2 + y * z)))
         if not (at(60, 60)[0] > 200 and at(60, 60)[1] < 60 and at(600, 200)[1] > 120 and at(600, 780)[2] > 120): bad.append(("orientation", name))
 colours = set(); v.key(HOME, .2)
 for _ in range(names.index("q2.gif")): v.key(N, .08)
@@ -53,6 +53,6 @@ v.key(N, .3); v.key(0x2E, .3); t = time.time()
 while "(1/1)" not in v.title() and time.time() - t < 8: time.sleep(.1)
 if os.path.exists(one + "/rustview-test.bmp") or "(1/1)" not in v.title(): bad.append(("delete", v.title()))
 v.close()
-empty = tempfile.mkdtemp(prefix="rustview-check-"); v = V(empty); v.shot("emptyfolder"); v.close()
+empty = tempfile.mkdtemp(prefix="rustview-check-"); v = V(empty); v.shot("emptyfolder"); v.close(); v = V(""); v.close()
 for x in (d, one, empty): shutil.rmtree(x)
 print("PROBLEMS:" if bad else "all good", *bad, sep="\n")

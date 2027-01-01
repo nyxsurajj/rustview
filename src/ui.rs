@@ -1,11 +1,13 @@
-//! The window: keys, mouse, menu, full screen, slide show.
+//! The window: keys, mouse, lists, questions, full screen, slide show. How it looks is in ui/draw.rs, where everything is in bars.rs.
+mod draw;
+mod frame;
 use crate::{
-    APP_NAME, ai, album, anim, bars::{self, Act, Id, Input, Item, R}, decode, early::Early, edit::{self, Edit}, gpu::{self, Align, Painter, Picture, Scene, Surface},
-    loader, setup, thumbs, tools, trace, video::{self, Player}, view::{self, View}, wide,
+    APP_NAME, ai, album, anim, bars::{self, Act, Does, From, Id, Input, Kind, R}, decode, early::Early, edit::{self, Edit}, gpu::{self, Picture, Scene, Surface},
+    loader, motion::{self, Clock, Fade, Flight, Hand, Pose, Spring}, setup, thumbs, tools, trace, video::{self, Player}, view::{self, Mat, View}, wide,
 };
 use std::{
-    cell::RefCell, ffi::OsString, os::windows::ffi::OsStringExt, path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering::Relaxed}, time::Instant,
+    cell::{Cell, RefCell}, ffi::OsString, os::windows::ffi::OsStringExt, path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering::Relaxed}, time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -24,6 +26,7 @@ const WM_FILES: u32 = WM_APP + 2; // lparam = Box<(u32, Vec<PathBuf>)>
 const WM_SURFACE: u32 = WM_APP + 4; // lparam = Box<Surface>
 const WM_RUN: u32 = WM_APP + 5; // lparam = Box<Later>
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const EM_SETSEL: u32 = 0x00B1;
 const TIMER_SLIDE: usize = 1;
 const TIMER_GRAPHICS: usize = 2;
 const TIMER_TOAST: usize = 3;
@@ -33,6 +36,8 @@ const TIMER_FRAME: usize = 6;
 const TIMER_OPENING: usize = 7;
 const TIMER_FIRST: usize = 8;
 const SLIDE_MS: u32 = 5000;
+/// The mouse rests for so long: the controls go.
+const IDLE_MS: u32 = 2000;
 
 #[derive(Default)]
 struct App {
@@ -46,21 +51,25 @@ struct App {
     pic: Option<Arc<Picture>>,
     /// Whose picture `pic` or `note` is; the one before stays on screen until the next is there.
     shown: Option<PathBuf>,
+    /// In place of a picture: what happened, why, and what can be done about it (a button, and the address it opens).
     note: String,
+    why: String,
+    help: Option<(&'static str, String)>,
     view: View,
     turns: u8,
-    drag: Option<(f64, f64)>,
     surface: Option<Surface>,
     graphics: bool, // the surface is being made, or was
     early: Option<Early>, // on screen until the surface is there and the picture on it
     win: (u32, u32),
+    large: bool, // as large as it can be beside the taskbar
     title: String,
     windowed: Option<(i32, WINDOWPLACEMENT)>, // full screen: the frame and place to go back to
     slides: bool,
     scale: f64, // 1 at 96 dots per inch
     strip: bool,
     info: bool,
-    facts: Option<(PathBuf, Vec<(&'static str, String)>)>,
+    pin: bool, // the controls stay
+    facts: Option<(PathBuf, tools::Facts)>,
     kind: (String, String), // of the current file: "JPG", "2.7 MB"
     edit: Option<Edit>,
     /// What is edited, when it is not the file itself: what the AI made of it.
@@ -75,23 +84,75 @@ struct App {
     muted: bool,
     looped: bool,
     pulled: Option<f64>, // where the slider of the video is held, 0 to 1
-    float: bool,         // in full screen: the video's bar is shown for a moment
     awake: bool,         // the screen is kept on
-    menu: Option<Menu>,
-    resize: Option<Resize>,
+    list: Option<List>,
+    programs: Vec<(String, IAssocHandler)>,
+    question: Option<Question>,
+    /// Who opens each of setup::KINDS, when that was asked; and whether the card that says so is open.
+    owners: Option<Vec<Option<String>>>,
+    offer: bool,
+    renaming: Option<HWND>,
     hover: Option<Id>,
     pressed: Option<Id>,
-    tip: bool,
+    focus: Option<Id>, // chosen with the Tab key
     mouse: (f64, f64),
+    still: (i32, i32), // where the mouse was on the screen: Windows also speaks of it when it has not moved
+    grab: Option<(f64, f64)>, // a side of the crop is held
+    hold: Option<Hold>,
+    wheel: f64, // what fine steps over the strip have come to
+    by_mouse: bool,
     asked: Option<Instant>, // when the picture that is not on screen yet was asked for
+
+    // what moves, and how
+    clock: Clock,
+    frame: f64, // of the screen, in seconds
+    pace: f64,  // 1; 0 for the checks, where everything is there at once
+    calm: bool, // the user wants no movement: things only fade
+    see: Option<Flight>,
+    /// The next change of the photo's place is one to be seen: how long it takes.
+    smooth: Option<f64>,
+    pull: (f64, f64), // how far the photo is pulled over its edge
+    room: [Spring; 4], // what it is seen in: left, top, right, bottom
+    reel: Spring,
+    chrome: Fade, // the controls
+    side: Fade,   // the details
+    tools: Fade,  // the editor
+    docked: Fade, // the dock has the buttons of the editor
+    offered: Fade,
+    said: Fade,
+    words: String, // in the message that is seen
+    dim: Fade,     // the question
+    left: Option<List>, // a list on its way out
+    tip: (Option<Id>, Fade),
+    tipped: Option<Instant>, // the last name went
+    hots: Vec<(Id, Fade)>,
+    push: Option<(Id, Fade)>,
+    drawn: Option<(Arc<Picture>, Mat)>,
+    /// The photo that was there, melting into the one that is.
+    before: Option<(Arc<Picture>, Was, Fade)>,
+    /// Where things are whose place depends on their text: found out when they are drawn.
+    spots: RefCell<Vec<(Id, R)>>,
+    cards: RefCell<Vec<R>>,
+    name_at: Cell<R>,
 }
-/// The menu of the right mouse button while it is open.
-struct Menu {
-    at: (f64, f64),
-    sel: Option<usize>,
-    sub: Option<(bars::Does, Vec<String>, Option<usize>)>,
-    programs: Vec<(String, IAssocHandler)>,
-}
+
+/// Where the photo lies that melts away: where it was; or, when the one that comes was made of it, always under that one, with this many turns.
+#[derive(Clone, Copy)]
+enum Was { There(Mat), Along(u8) }
+
+/// The photo in the hand.
+struct Hold { from: (f64, f64), hand: Hand, /** Its middle when it was taken; None as long as the hand has hardly moved. */ at: Option<(f64, f64)> }
+
+/// An entry of a list as it is now.
+struct Row { icon: char, name: String, key: &'static str, does: Does, /** What is so already. */ on: bool }
+/// A list that is open.
+struct List { rows: Vec<Option<Row>>, wide: f64, from: From, sel: Option<usize>, show: Fade, /** The one that is open beside it, and the entry it belongs to. */ sub: Option<(usize, Box<List>)>, /** The button it belongs to. */ of: Option<Act> }
+impl List { fn laid(&self, b: &Input) -> bars::List { bars::list(&self.rows.iter().map(Option::is_some).collect::<Vec<_>>(), self.wide, self.from, b.win, b.scale) } }
+
+/// What has to be answered before anything else goes on.
+enum Question { Size(Resize), Ask(Ask) }
+type Then = Box<dyn FnOnce(HWND)>;
+struct Ask { title: &'static str, text: &'static str, yes: &'static str, no: &'static str, then: Option<Then>, sel: Option<bool> }
 
 /// The question for a new size while it is open.
 struct Resize { text: [String; 2], full: (f64, f64), linked: bool, field: usize, fresh: bool, sel: Option<bars::Ask> }
@@ -118,10 +179,16 @@ impl App {
     fn path(&self) -> Option<&PathBuf> { self.files.get(self.idx) }
     fn bars(&self) -> Input {
         Input {
-            win: (self.win.0.max(1) as f64, self.win.1.max(1) as f64), scale: if self.scale > 0.0 { self.scale } else { 1.0 }, hidden: self.windowed.is_some() || self.files.is_empty(),
-            edit: self.edit.is_some(), strip: self.strip, info: self.info, idx: self.idx, count: self.files.len(), full: self.windowed.is_some(),
-            video: self.path().is_some_and(|p| video::is_video(p)), float: self.float,
+            win: (self.win.0.max(1) as f64, self.win.1.max(1) as f64), scale: if self.scale > 0.0 { self.scale } else { 1.0 }, empty: self.files.is_empty(), full: self.windowed.is_some(), large: self.large,
+            edit: self.edit.is_some(), strip: self.strip, info: self.info, pin: self.pin, video: self.path().is_some_and(|p| video::is_video(p)),
+            idx: self.idx, count: self.files.len(), listing: self.listing, reel: self.reel.v, beside: (self.side.v, self.tools.v),
         }
+    }
+    /// Until the graphics card can be used the picture is made for exactly the space it has in this window.
+    fn ask_early(&self) {
+        let b = self.bars();
+        let r = Input { empty: false, listing: b.listing || b.empty, ..b }.area();
+        *loader::EARLY_SIZE.lock().unwrap_or_else(|e| e.into_inner()) = (r.w as u32, r.h as u32);
     }
     /// The space for the picture.
     fn win(&self) -> (f64, f64) { let a = self.bars().area(); (a.w, a.h) }
@@ -130,14 +197,126 @@ impl App {
     fn size(&self) -> Option<(f64, f64)> {
         self.pic.as_ref().map(|p| view::turned(p.orientation, self.turns(), p.full.0 as f64, p.full.1 as f64).1)
     }
-    /// Its zoom, and where it is in the window.
+    /// Its zoom, and where it is in the window when it has arrived there.
     fn place(&self) -> Option<(f64, R)> {
         let (size, a) = (self.size()?, self.bars().area());
         let (z, x, y) = self.view.place(size, (a.w, a.h));
+        // whole pixels: at 100 % each one of the picture is one of the screen
         Some((z, R::new((a.x + x).round(), (a.y + y).round(), size.0 * z, size.1 * z)))
     }
-    fn under(&self, x: f64, y: f64) -> Option<Id> { self.bars().items().into_iter().find(|i| i.r.has(x, y)).map(|i| i.id) }
-    fn on_picture(&self, x: f64, y: f64) -> bool { self.bars().area().has(x, y) }
+    fn goal(&self) -> Option<Pose> {
+        let (zoom, r) = self.place()?;
+        let (x, y) = r.middle();
+        Some(Pose { zoom, x, y, turn: motion::nearest(self.see.map_or(0.0, |s| s.goal().turn), self.turns()) })
+    }
+    /// Where it is on the screen now.
+    fn seen(&self) -> Option<R> {
+        let (at, size) = (self.see?.now(), self.size()?);
+        let (w, h) = (size.0 * at.zoom, size.1 * at.zoom);
+        Some(R::new(at.x + self.pull.0 - w / 2.0, at.y + self.pull.1 - h / 2.0, w, h))
+    }
+    /// What it is seen in now.
+    fn room(&self) -> R { let [l, t, r, b] = self.room.map(|s| s.v.round()); R::new(l, t, r - l, b - t) }
+    /// From the picture's stored pixels to the screen.
+    fn laid(&self, p: &Picture) -> Option<Mat> {
+        let (see, r) = (self.see?, self.seen()?);
+        let (m, _) = view::placed(p.orientation, self.turns(), self.edit.is_some_and(|e| e.flip), p.full.0 as f64, p.full.1 as f64);
+        let (at, (x, y)) = (see.now(), r.middle());
+        let m = m.then(Mat::scale(at.zoom, at.zoom)).then(Mat::shift(r.x, r.y));
+        let more = (at.turn - see.goal().turn).to_radians();
+        Some(if more == 0.0 { m } else { m.then(Mat::shift(-x, -y)).then(Mat::turn(more)).then(Mat::shift(x, y)) })
+    }
+
+    /// The same for the one that melts away.
+    fn laid_before(&self) -> Option<(&Arc<Picture>, Mat, f64)> {
+        let (p, was, f) = self.before.as_ref()?;
+        let m = match *was { Was::There(m) => m, Was::Along(turns) => {
+            let (r, (m, size)) = (self.seen()?, view::placed(p.orientation, turns, false, p.full.0 as f64, p.full.1 as f64));
+            m.then(Mat::scale(r.w / size.0, r.h / size.1)).then(Mat::shift(r.x, r.y))
+        } };
+        Some((p, m, f.v))
+    }
+
+    fn time(&self, t: f64) -> f64 { t * self.pace }
+    /// The photo goes to its next place instead of being there.
+    fn glide(&mut self) { if !self.calm && self.pace > 0.0 { self.smooth = Some(self.time(motion::GLIDE)) } }
+    fn run_film(&mut self, glide: bool) { let to = self.idx as f64; if glide && !self.calm && self.pace > 0.0 { self.reel.go(to, self.time(motion::GLIDE)) } else { self.reel.set(to) } }
+    /// How far this button is lit by the mouse; and how far it is pressed.
+    fn hot(&self, id: Id) -> f64 { self.hots.iter().find(|h| h.0 == id).map_or(0.0, |h| h.1.v) }
+    fn down(&self, id: Id) -> f64 { self.push.filter(|p| p.0 == id).map_or(0.0, |p| p.1.v) }
+
+    /// Everything goes on by `dt` seconds. True: something moves still.
+    fn advance(&mut self, dt: f64) -> bool {
+        // where the photo should be now, and whether it goes there or simply is there
+        let smooth = self.smooth.take();
+        self.view.fill = self.windowed.is_some() && self.bars().video;
+        if let Some(goal) = self.goal() {
+            match (&mut self.see, smooth) {
+                (Some(s), Some(t)) => if goal != s.goal() { s.go(goal, t) },
+                (Some(s), None) => if goal != s.goal() { *s = Flight::at(goal) },
+                (none, _) => *none = Some(Flight::at(Pose { turn: self.turns as f64 * 90.0, ..goal })),
+            }
+        } else { self.see = None }
+        // its room goes along, or its edges would be cut off before it is smaller
+        let r = self.bars().area();
+        for (s, to) in self.room.iter_mut().zip([r.x, r.y, r.x + r.w, r.y + r.h]) {
+            match smooth { Some(t) if self.see.is_some() => if s.to != to { s.go(to, t) }, _ => if s.to != to { s.set(to) } }
+        }
+        let (card, hide, press) = (self.time(motion::CARD), self.time(motion::SHOW), self.time(motion::PRESS));
+        self.side.turn(self.info && self.edit.is_none() && !self.files.is_empty(), if self.info { card } else { hide });
+        self.tools.turn(self.edit.is_some(), if self.edit.is_some() { card } else { hide });
+        // when none was there, only the new one comes
+        self.docked.turn(self.edit.is_some(), if !self.chrome.seen() { 0.0 } else if self.edit.is_some() { card } else { hide });
+        self.offered.turn(self.offer, if self.offer { card } else { hide });
+        let words = if self.toast.is_empty() { &self.busy } else { &self.toast };
+        if !words.is_empty() && *words != self.words { self.words = words.clone() }
+        self.said.turn(!words.is_empty(), if words.is_empty() { hide } else { self.time(0.2) });
+
+        let mut moves = self.see.as_mut().is_some_and(|s| s.step(dt));
+        moves |= self.reel.step(dt, 0.002);
+        for s in &mut self.room { moves |= s.step(dt, 0.5) }
+        for f in [&mut self.chrome, &mut self.side, &mut self.tools, &mut self.docked, &mut self.offered, &mut self.said, &mut self.dim, &mut self.tip.1] { moves |= f.step(dt) }
+        for h in &mut self.hots { h.1.turn(self.hover == Some(h.0), press); moves |= h.1.step(dt) }
+        self.hots.retain(|h| h.1.seen() || h.1.on());
+        if let Some(p) = &mut self.push { p.1.turn(self.pressed == Some(p.0), press); moves |= p.1.step(dt); if !p.1.seen() && !p.1.on() { self.push = None } }
+        for l in [&mut self.list, &mut self.left].into_iter().flatten() {
+            moves |= l.show.step(dt);
+            if let Some((_, sub)) = &mut l.sub { moves |= sub.show.step(dt) }
+        }
+        self.left = self.left.take().filter(|l| l.show.seen());
+        if let Some(b) = &mut self.before { moves |= b.2.step(dt) }
+        self.before = self.before.take().filter(|b| b.2.seen());
+        if !self.dim.seen() && !self.dim.on() { self.question = None }
+        moves
+    }
+
+    /// Without a photo there is nothing to turn, and after the last one no next one.
+    fn can(&self, what: Act) -> bool {
+        match what {
+            Act::Prev => self.idx > 0 || self.slides,
+            Act::Next => self.idx + 1 < self.files.len() || self.slides,
+            Act::Right | Act::Left | Act::Closer | Act::Farther | Act::ZoomMenu | Act::Play | Act::Save => self.pic.is_some(),
+            _ => !for_pictures(what) || self.pic.is_some() && !self.bars().video,
+        }
+    }
+    /// Everything that can be pressed now, and where it is.
+    fn things(&self) -> Vec<(Id, R)> {
+        let mut v = self.spots.borrow().clone();
+        let b = self.bars();
+        if self.chrome.on() || b.empty { v.extend(b.items().into_iter().map(|i| (i.id, if let Id::Thumb(_) = i.id { R { h: i.r.h + 22.0 * b.scale, ..i.r } } else { i.r }))) }
+        v
+    }
+    fn under(&self, x: f64, y: f64) -> Option<Id> { self.things().into_iter().find(|i| i.1.has(x, y)).map(|i| i.0) }
+    /// Nothing floats here: it is the photo's.
+    fn free(&self, x: f64, y: f64) -> bool {
+        let b = self.bars();
+        !self.cards.borrow().iter().any(|r| r.has(x, y)) && !((self.chrome.on() || b.empty) && b.sheets().iter().any(|r| r.has(x, y)))
+    }
+    /// The mouse rests: nobody needs the controls.
+    fn may_rest(&self) -> bool {
+        !self.pin && self.edit.is_none() && self.list.is_none() && self.question.is_none() && self.pressed.is_none() && self.hold.is_none() && self.focus.is_none() && self.renaming.is_none()
+            && self.pic.is_some() && self.free(self.mouse.0, self.mouse.1)
+    }
 }
 
 type Later = Box<dyn FnOnce(HWND) + Send>;
@@ -165,10 +344,28 @@ pub(crate) fn say(hwnd: isize, words: String) {
     if unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_RUN, WPARAM(0), LPARAM(ptr as isize)) }.is_err() { drop(unsafe { Box::from_raw(ptr) }) }
 }
 
+/// The question whether this should be the program for pictures; `who` opens them now. From any thread.
+pub(crate) fn offer(hwnd: isize, who: Vec<Option<String>>) {
+    let f: Later = Box::new(move |hwnd| {
+        // not in the middle of something
+        if APP.with_borrow_mut(|a| { let free = a.edit.is_none() && a.windowed.is_none() && a.question.is_none() && !a.files.is_empty(); if free { (a.owners, a.offer) = (Some(who), true) } free }) { redraw(hwnd) }
+    });
+    let ptr = Box::into_raw(Box::new(f));
+    if unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_RUN, WPARAM(0), LPARAM(ptr as isize)) }.is_err() { drop(unsafe { Box::from_raw(ptr) }) }
+}
+
+/// Who opens pictures now, for the card that is open or is to be opened.
+fn ask_owners(hwnd: HWND, open: bool) {
+    work(hwnd, setup::owners, move |hwnd, who| {
+        APP.with_borrow_mut(|a| { a.owners = Some(who); a.offer |= open && !a.files.is_empty() });
+        redraw(hwnd);
+    });
+}
+
 /// A few words over the picture, for a moment.
 fn toast(hwnd: HWND, s: impl Into<String>) {
-    APP.with_borrow_mut(|a| a.toast = s.into());
-    unsafe { SetTimer(Some(hwnd), TIMER_TOAST, 3500, None); }
+    let n = APP.with_borrow_mut(|a| { a.toast = s.into(); a.toast.chars().count() });
+    unsafe { SetTimer(Some(hwnd), TIMER_TOAST, 2000 + 35 * n as u32, None); }
     redraw(hwnd);
 }
 
@@ -183,25 +380,35 @@ pub fn run(arg: Option<PathBuf>) {
     let moving = path.as_ref().is_some_and(|p| video::is_video(p));
     if let Some(p) = path.as_ref().filter(|_| !folder && !moving) { loader::show(p, screen) }
     unsafe {
+        // the checks may want everything larger than the screen here asks for
+        let scale = |dpi: u32| std::env::var("RUSTVIEW_SCALE").ok().filter(|_| trace::on()).and_then(|v| v.parse().ok()).unwrap_or(dpi as f64 / 96.0);
+        let dpi = GetDpiForSystem() as i32;
+        let shown = place_file().and_then(|f| std::fs::read_to_string(f.with_file_name("bars.txt")).ok()).unwrap_or_default();
+        APP.with_borrow_mut(|a| {
+            (a.scale, a.strip, a.info, a.pin) = (scale(dpi as u32), !shown.contains("nostrip"), shown.contains("info"), shown.contains("pin"));
+            (a.muted, a.looped) = (shown.contains("muted"), shown.contains("loop"));
+            (a.frame, a.pace, a.calm) = (1.0 / 60.0, 1.0, !animated());
+            // for the checks everything is there at once, unless movement is what they look at
+            if trace::on() { a.pace = std::env::var("RUSTVIEW_MOTION").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0) }
+            a.chrome = Fade::at(a.pin);
+            a.volume = shown.split_whitespace().find_map(|w| w.strip_prefix("volume=")?.parse().ok()).unwrap_or(1.0f64).clamp(0.0, 1.0);
+        });
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let (w, h) = ((1280 * dpi / 96).min(sw * 9 / 10), (800 * dpi / 96).min(sh * 9 / 10));
+        let place = saved_place();
+        // a camera's preview is there before the window: it is made for the size this one is going to have
+        APP.with_borrow_mut(|a| { a.win = frame::inside(place.as_ref(), (w, h), dpi as u32); a.ask_early() });
         let Ok(inst) = GetModuleHandleW(None) else { return };
         let class = wide(APP_NAME);
         let icon = |size| LoadImageW(Some(inst.into()), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(size), GetSystemMetrics(size), LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32, hIcon: icon(SM_CXICON), hIconSm: icon(SM_CXSMICON),
             style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: inst.into(), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: CreateSolidBrush(COLORREF(0x0018_1616)), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default()
+            hbrBackground: CreateSolidBrush(COLORREF(crate::look::CANVAS & 0xFF_FFFF)), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default()
         };
         RegisterClassExW(&wc);
-        let dpi = GetDpiForSystem() as i32;
-        let shown = place_file().and_then(|f| std::fs::read_to_string(f.with_file_name("bars.txt")).ok()).unwrap_or_default();
-        APP.with_borrow_mut(|a| {
-            (a.scale, a.strip, a.info) = (dpi as f64 / 96.0, shown.contains("strip"), shown.contains("info"));
-            (a.muted, a.looped) = (shown.contains("muted"), shown.contains("loop"));
-            a.volume = shown.split_whitespace().find_map(|w| w.strip_prefix("volume=")?.parse().ok()).unwrap_or(1.0f64).clamp(0.0, 1.0);
-        });
-        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let (w, h) = ((1280 * dpi / 96).min(sw * 9 / 10), (800 * dpi / 96).min(sh * 9 / 10));
         let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), wc.lpszClassName, wc.lpszClassName, WS_OVERLAPPEDWINDOW, (sw - w) / 2, (sh - h) / 2, w, h, None, None, Some(inst.into()), None) else { return };
+        frame::begin(hwnd);
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
         // Windows would fade the window in for a fifth of a second; later animations (minimize) stay
@@ -209,22 +416,39 @@ pub fn run(arg: Option<PathBuf>) {
         DragAcceptFiles(hwnd, true);
         match path {
             Some(p) => open(hwnd, p),
-            None => APP.with_borrow_mut(|a| a.note = "Drop a picture or a folder here".into()),
+            None => { APP.with_borrow_mut(|a| (a.note, a.why) = ("Open a photo".into(), "or drop a photo, a video or a folder here".into())); ask_owners(hwnd, false) }
         }
         loader::attach(hwnd);
-        APP.with_borrow_mut(|a| a.scale = GetDpiForWindow(hwnd) as f64 / 96.0);
-        let place = saved_place();
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        APP.with_borrow_mut(|a| (a.scale, a.still, a.mouse) = (scale(GetDpiForWindow(hwnd)), (p.x, p.y), (-1.0, -1.0)));
         if let Some(p) = place { let _ = SetWindowPlacement(hwnd, &p); } else { let _ = ShowWindow(hwnd, SW_SHOWNORMAL); }
         trace::event("window");
         // starting the graphics driver holds up the window: it comes after the first picture, or soon in any case
         if folder || moving || APP.with_borrow(|a| a.files.is_empty()) { start_graphics(hwnd) } else { SetTimer(Some(hwnd), TIMER_GRAPHICS, 250, None); }
         setup::look_for_updates(hwnd.0 as isize);
+        setup::ask_default(hwnd.0 as isize);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            if rename_key(&m) { continue }
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
     }
+}
+
+/// Windows moves things on this computer: the user has not switched it off, and the picture does not go to another one over a network.
+fn animated() -> bool {
+    let mut on = BOOL(1);
+    unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
+    on.as_bool() && unsafe { GetSystemMetrics(SM_REMOTESESSION) } == 0
+}
+
+/// Somebody has the screen read to them: Windows' own lists and questions can be read, what is drawn here cannot.
+fn read_aloud() -> bool {
+    let mut on = BOOL(0);
+    unsafe { let _ = SystemParametersInfoW(SPI_GETSCREENREADER, 0, Some((&raw mut on).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
+    on.as_bool()
 }
 
 fn start_graphics(hwnd: HWND) {
@@ -253,7 +477,8 @@ fn open(hwnd: HWND, path: PathBuf) {
     let dir = if folder { Some(path.clone()) } else { path.parent().map(Into::into) };
     let scan = APP.with_borrow_mut(|a| {
         a.files = if folder { Vec::new() } else { vec![path] };
-        (a.idx, a.listing, a.steps, a.back, a.edit, a.base) = (0, true, 0, false, None, None);
+        (a.idx, a.listing, a.steps, a.back, a.edit, a.base, a.list) = (0, true, 0, false, None, None, None);
+        a.reel.set(0.0);
         a.scan += 1;
         a.scan
     });
@@ -279,7 +504,8 @@ fn listed(hwnd: HWND, scan: u32, mut files: Vec<PathBuf>) {
             if let Some(f) = files.get_mut(a.idx) { *f = a.files[0].clone() }
         }
         a.files = files;
-        if a.files.is_empty() { (a.pic, a.shown, a.note) = (None, None, "No pictures in this folder".into()) }
+        a.run_film(false);
+        if a.files.is_empty() { nothing(a, "No pictures in this folder") }
         Some((first, std::mem::take(&mut a.steps)))
     });
     match step {
@@ -289,6 +515,9 @@ fn listed(hwnd: HWND, scan: u32, mut files: Vec<PathBuf>) {
         None => {}
     }
 }
+
+/// The window is empty.
+fn nothing(a: &mut App, what: &str) { (a.pic, a.shown, a.note, a.why, a.help) = (None, None, what.into(), "Drop a photo, a video or another folder here".into(), None) }
 
 /// The picture at `idx` is wanted on screen.
 fn load(hwnd: HWND) {
@@ -327,8 +556,10 @@ fn play(hwnd: HWND, path: &Path, turn: u32) {
 fn unplayable(hwnd: HWND, why: String) {
     APP.with_borrow_mut(|a| {
         (a.pic, a.shown, a.asked) = (None, a.path().cloned(), None);
-        a.note = format!("Cannot play this video. {}", why.trim());
+        (a.note, a.why) = ("This video cannot be played".into(), why.trim().into());
+        a.help = a.why.contains("codec").then(|| ("Look for it in the Store", "ms-windows-store://search/?query=video%20extensions".into()));
     });
+    wake(hwnd);
     title(hwnd);
     redraw(hwnd);
     neighbours();
@@ -349,8 +580,7 @@ fn played(hwnd: HWND, turn: u32, event: u32) {
         // the video before, or the picture, stays until the first frame is there
         let first = APP.with_borrow_mut(|a| {
             let Some(p) = a.video.as_mut().and_then(|v| v.frame()) else { return false };
-            (a.view, a.turns, a.drag, a.edit, a.base, a.lines) = (View::default(), 0, None, None, None, None);
-            a.note.clear();
+            a.fresh();
             (a.pic, a.shown, a.early) = (Some(p), a.path().cloned(), None);
             true
         });
@@ -377,7 +607,7 @@ fn on_video(f: impl FnOnce(&mut Player)) {
 fn remember() {
     let on = APP.with_borrow(|a| {
         let word = |on: bool, w: &'static str| if on { w } else { "" };
-        format!("{} {} {} {} volume={:.2}", word(a.strip, "strip"), word(a.info, "info"), word(a.muted, "muted"), word(a.looped, "loop"), a.volume)
+        format!("{} {} {} {} {} volume={:.2}", word(!a.strip, "nostrip"), word(a.info, "info"), word(a.pin, "pin"), word(a.muted, "muted"), word(a.looped, "loop"), a.volume)
     });
     if let Some(f) = place_file() { let _ = f.parent().map(std::fs::create_dir_all); let _ = std::fs::write(f.with_file_name("bars.txt"), on); }
 }
@@ -398,6 +628,18 @@ fn stay_awake(on: bool) {
     }
 }
 
+impl App {
+    /// Another photo takes its place: fitted, as it was stored, and nothing found in it yet.
+    fn fresh(&mut self) {
+        (self.view, self.turns, self.hold, self.grab, self.edit, self.base, self.lines) = (View::default(), 0, None, None, None, None, None);
+        (self.see, self.pull, self.help) = (None, (0.0, 0.0), None);
+        self.note.clear();
+        self.why.clear();
+    }
+    /// What is on the screen melts away over what comes next.
+    fn melt(&mut self) { if self.pace > 0.0 && let Some((p, m)) = self.drawn.take() { let mut f = Fade::at(true); f.turn(false, self.time(motion::MELT)); self.before = Some((p, Was::There(m), f)) } }
+}
+
 /// Takes what the loader has for the current picture.
 fn arrived(hwnd: HWND) {
     let Some(path) = APP.with_borrow(|a| a.path().cloned()) else { return };
@@ -413,12 +655,14 @@ fn arrived(hwnd: HWND) {
             Ok(p) => {
                 if same && a.pic.as_ref().is_some_and(|old| Arc::ptr_eq(old, &p) || (p.preview && !old.preview)) { return false }
                 if !same {
-                    (a.view, a.turns, a.drag, a.edit, a.base, a.lines) = (View::default(), 0, None, None, None, None);
+                    if a.slides { a.melt() }
+                    a.fresh();
                 } else if let (Some(z), Some(old)) = (a.view.zoom, &a.pic) {
                     // from the preview to the picture: the same place at the same size on screen
                     a.view.zoom = Some(z * old.full.0 as f64 / p.full.0 as f64);
                 }
-                a.note.clear();
+                // it comes while the one before is on its way somewhere: it goes on there
+                if a.see.is_some_and(|s| !s.there()) { a.glide() }
                 a.pic = Some(p.clone());
                 a.shown = Some(path.clone());
                 !p.preview
@@ -426,16 +670,15 @@ fn arrived(hwnd: HWND) {
             Err(e) => {
                 if same && a.pic.is_none() { return false }
                 // a preview is better than nothing, but only the message says what is wrong
+                a.fresh();
                 (a.pic, a.shown) = (None, Some(path.clone()));
-                a.note = format!("Cannot open this picture: {}", e.trim());
-                let codec = |e: &str| ["heic", "heif", "webp"].contains(&e);
-                if crate::preview::is_raw(&path) || path.extension().and_then(|e| e.to_str()).is_some_and(|e| codec(&e.to_lowercase())) {
-                    a.note += "\nThis format needs a free codec from the Microsoft Store.";
-                }
+                (a.note, a.why) = ("This picture cannot be opened".into(), e.why);
+                a.help = e.codec.map(|id| ("Get it in the Store", format!("ms-windows-store://pdp/?ProductId={id}")));
                 true
             }
         }
     });
+    if APP.with_borrow(|a| a.pic.is_none()) { wake(hwnd) }
     title(hwnd);
     unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
     facts(hwnd);
@@ -448,7 +691,7 @@ fn arrived(hwnd: HWND) {
 /// The details shown at the side, read when they are seen.
 fn facts(hwnd: HWND) {
     let Some(p) = APP.with_borrow(|a| a.path().filter(|p| a.info && a.facts.as_ref().is_none_or(|f| f.0 != **p)).cloned()) else { return };
-    work(hwnd, move || { let f = tools::details(&p); (p, f) }, |hwnd, f| {
+    work(hwnd, move || { let f = tools::facts(&p); (p, f) }, |hwnd, f| {
         if APP.with_borrow_mut(|a| { let now = a.path() == Some(&f.0); if now { a.facts = Some(f) } now }) { redraw(hwnd) }
     });
 }
@@ -480,6 +723,7 @@ fn go(hwnd: HWND, to: impl FnOnce(usize, usize) -> usize) {
         if n == a.idx { return false }
         a.back = n < a.idx;
         a.idx = n;
+        a.run_film(a.by_mouse);
         true
     });
     if moved { load(hwnd) }
@@ -509,11 +753,11 @@ fn title(hwnd: HWND) {
 }
 
 fn paint(hwnd: HWND) {
-    let begun = Instant::now();
-    let (mut early, mut again) = (false, false);
+    let (mut early, mut again, mut unseen) = (false, false, false);
     let lost = APP.with_borrow_mut(|a| {
         if a.win.0 == 0 || a.win.1 == 0 { return false }
-        if a.surface.is_none() || (a.pic.is_none() && a.note.is_empty()) {
+        let waits = a.pic.is_none() && a.note.is_empty() && !a.files.is_empty();
+        if a.surface.is_none() || waits {
             if let Some(e) = &a.early {
                 let b = a.bars();
                 e.draw(hwnd, b.area(), b.win);
@@ -522,7 +766,7 @@ fn paint(hwnd: HWND) {
                 return false;
             }
             // nothing to show yet: a first empty frame would only cover what is drawn without the graphics card
-            if a.surface.is_none() || (a.shown.is_none() && !a.files.is_empty()) { return false }
+            if a.surface.is_none() || a.shown.is_none() { return false }
         }
         a.early = None;
         if a.shown.as_ref() == a.files.get(a.idx) && let Some(v) = &mut a.video {
@@ -530,22 +774,32 @@ fn paint(hwnd: HWND) {
             again = v.moving();
         }
         let Some(mut s) = a.surface.take() else { return false };
+        s.ready();
+        let begun = Instant::now();
+        let moved = a.clock.runs();
+        let dt = a.clock.tick(begun, a.frame);
+        let moves = a.advance(dt);
+        if !moves { a.clock.stop() }
+        again |= moves;
         let b = a.bars();
-        if b.strip().h > 0.0 {
+        if (a.chrome.seen() || a.chrome.on()) && b.strip().is_some() {
             let mut v: Vec<usize> = b.items().iter().filter_map(|i| if let Id::Thumb(n) = i.id { Some(n) } else { None }).collect();
             v.sort_by_key(|n| n.abs_diff(a.idx));
             thumbs::want(v.into_iter().map(|n| a.files[n].clone()).collect());
         }
-        let place = a.pic.as_ref().zip(a.place()).map(|(p, (z, at))| {
-            let (m, _) = view::placed(p.orientation, a.turns(), a.edit.is_some_and(|e| e.flip), p.full.0 as f64, p.full.1 as f64);
-            // whole pixels: at 100 % each one of the picture is one of the screen
-            (p.clone(), m.then(view::Mat::scale(z, z)).then(view::Mat::shift(at.x, at.y)))
-        });
+        let place = a.pic.clone().and_then(|p| { let m = a.laid(&p)?; Some((p, m)) });
+        // the photo itself moves, or its light does: then a frame has to be quick
+        let quick = a.see.is_some_and(|s| !s.there()) || a.hold.is_some() || a.pull != (0.0, 0.0) || matches!(a.pressed, Some(Id::Adjust(_)));
         let app = &*a;
         let r = s.resize(a.win).and_then(|()| s.draw(Scene {
-            pic: place.as_ref().map(|(p, m)| (p, *m)), area: b.area(), colours: a.edit.and_then(|e| edit::matrix(e.adjust)), check: a.base.as_ref().and(a.place()).map(|p| p.1), over: &|p| draw_over(p, app, &b),
-        }));
-        a.surface = Some(s);
+            pic: place.as_ref().map(|(p, m)| (p, *m)), before: a.laid_before(), area: a.room(), colours: a.edit.and_then(|e| edit::matrix(e.adjust)),
+            check: a.base.as_ref().and(a.seen()), moves: quick, over: &|p| draw::over(p, app, &b),
+        }, false));
+        if trace::on() && (moves || moved) && let Some(see) = a.see {
+            let p = see.now();
+            trace::event(&format!("moves zoom {:.5} x {:.2} y {:.2} turn {:.2} reel {:.3} chrome {:.3} frames {:.0}", p.zoom, p.x, p.y, p.turn, a.reel.v, a.chrome.v, dt / a.frame));
+        }
+        unseen = !s.seen && !trace::on(); // the checks look at a desktop that is not shown
         if trace::on() && let Some((p, _)) = &place && r.is_ok() {
             trace::event(&format!("drawn in {:.1}", begun.elapsed().as_secs_f64() * 1000.0));
             if a.shown.as_ref() == a.files.get(a.idx) {
@@ -553,6 +807,9 @@ fn paint(hwnd: HWND) {
                 if !p.preview && let Some(t) = a.asked.take() { trace::event(&format!("step took {:.1}", t.elapsed().as_secs_f64() * 1000.0)) }
             }
         }
+        a.drawn = place;
+        if again && r.is_ok() && !unseen { s.pace(begun, a.frame) }
+        a.surface = Some(s);
         r.is_err()
     });
     if early { start_graphics(hwnd) }
@@ -561,8 +818,8 @@ fn paint(hwnd: HWND) {
         // the next frame is asked for right after this one, and Windows sends timers only when nothing is to be drawn: they get their turn here
         let mut m = MSG::default();
         while unsafe { PeekMessageW(&mut m, Some(hwnd), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() { unsafe { DispatchMessageW(&m); } }
-        // showing it waited for the screen; when it did not (the window is covered), this is waited for instead
-        if begun.elapsed().as_millis() < 3 { unsafe { SetTimer(Some(hwnd), TIMER_FRAME, 10, None); } } else { redraw(hwnd) }
+        // nobody can see it: there is no hurry
+        if unseen { unsafe { SetTimer(Some(hwnd), TIMER_FRAME, 100, None); } } else { redraw(hwnd) }
     }
     if lost {
         // the graphics driver was reset or updated: begin again with a new device
@@ -575,250 +832,6 @@ fn paint(hwnd: HWND) {
     }
 }
 
-const BAR: u32 = 0xFF20_2020;
-const TEXT: u32 = 0xFFF0_F0F0;
-const DIM: u32 = 0xFFA8_A8A8;
-const ACCENT: u32 = 0xFFE8_622F;
-
-/// Everything but the picture.
-fn draw_over(p: &Painter, a: &App, b: &Input) {
-    let s = b.scale;
-    let area = b.area();
-    if a.pic.is_none() { p.text(&a.note, R::new(area.x + 20.0 * s, area.y, area.w - 40.0 * s, area.h), 15.0 * s, Align::Centre, DIM) }
-    if let Some((_, pic)) = a.place() {
-        if let Some(e) = &a.edit && (e.cropping || e.crop != [0.0, 0.0, 1.0, 1.0]) { p.clip(area, || crop(p, e, pic, s)) }
-        if let Some(lines) = a.lines.as_ref().filter(|l| !l.is_empty()) {
-            p.clip(area, || for l in lines {
-                let r = line_on(pic, l).inset(-2.0 * s);
-                p.fill(r, 3.0 * s, if r.has(a.mouse.0, a.mouse.1) { 0x80E8_622F } else { 0x40E8_622F });
-                p.frame(r, 3.0 * s, s, 0xC0E8_622F);
-            });
-        }
-    }
-    let words = if a.toast.is_empty() { &a.busy } else { &a.toast };
-    if !words.is_empty() {
-        let (w, _) = p.measure(words, 14.0 * s, Align::Centre, area.w - 80.0 * s);
-        let r = R::new(area.x + (area.w - w) / 2.0 - 18.0 * s, area.y + area.h - 60.0 * s, w + 36.0 * s, 40.0 * s);
-        p.fill(r, 8.0 * s, 0xE628_2828);
-        p.frame(r, 8.0 * s, s, 0x30FF_FFFF);
-        p.text(words, r, 14.0 * s, Align::Centre, TEXT);
-    }
-    if b.hidden {
-        let r = b.bottom();
-        if r.h > 0.0 { p.fill(r, 0.0, 0xD020_2020) }
-        for i in &b.items() { item(p, a, b, i) }
-        return menus(p, a, b);
-    }
-    for r in [b.top(), b.bottom(), b.strip(), b.side()] { p.fill(r, 0.0, BAR) }
-    let side = b.side();
-    if side.w > 0.0 { p.fill(R::new(side.x, side.y, s, side.h), 0.0, 0x20FF_FFFF) }
-    let items = b.items();
-    // the name in the middle, where the buttons leave room
-    let left = items.iter().filter(|i| i.r.y < b.top().h && i.r.x < b.win.0 / 2.0).map(|i| i.r.x + i.r.w).fold(0.0, f64::max);
-    let right = items.iter().filter(|i| i.r.y < b.top().h && i.r.x > b.win.0 / 2.0).map(|i| i.r.x).fold(b.win.0, f64::min);
-    let half = (b.win.0 / 2.0 - left).min(right - b.win.0 / 2.0) - 12.0 * s;
-    if half > 60.0 * s && let Some(n) = a.path().and_then(|p| p.file_name()) {
-        p.text(&n.to_string_lossy(), R::new(b.win.0 / 2.0 - half, 0.0, half * 2.0, b.top().h), 13.0 * s, Align::Centre, TEXT);
-    }
-    if let Some(r) = b.details() {
-        let mut t = a.kind.0.clone();
-        if let (Some(z), Some(pic)) = (a.size(), &a.pic) && !pic.preview { t += &format!("   |   {} × {}", z.0, z.1) }
-        p.text(&format!("{t}   |   {}   |   {} of {}", a.kind.1, a.idx + 1, a.files.len()), r, 12.0 * s, Align::Left, DIM);
-    }
-    p.clip(R::new(0.0, 0.0, b.win.0, b.win.1), || for i in &items { item(p, a, b, i) });
-    if a.edit.is_some() && side.w > 0.0 {
-        for (n, name) in edit::NAMES.iter().enumerate() {
-            let r = R::new(side.x + 16.0 * s, side.y + (12.0 + n as f64 * 60.0) * s, side.w - 32.0 * s, 20.0 * s);
-            p.text(name, r, 13.0 * s, Align::Left, TEXT);
-            p.text(&format!("{:.0}", a.edit.map_or(0.0, |e| e.adjust[n]) * 100.0), r, 13.0 * s, Align::Right, DIM);
-        }
-    } else if side.w > 0.0 {
-        let w = side.w - 32.0 * s;
-        let mut y = side.y + 14.0 * s;
-        p.text("Details", R::new(side.x + 16.0 * s, y, w, 24.0 * s), 16.0 * s, Align::Left, TEXT);
-        y += 36.0 * s;
-        p.clip(side, || for (k, v) in a.facts.iter().filter(|f| Some(&f.0) == a.path()).flat_map(|f| &f.1) {
-            let (_, h) = p.measure(v, 13.0 * s, Align::Lines, w);
-            p.text(k, R::new(side.x + 16.0 * s, y, w, 16.0 * s), 11.0 * s, Align::Left, DIM);
-            p.text(v, R::new(side.x + 16.0 * s, y + 16.0 * s, w, h + 2.0), 13.0 * s, Align::Lines, TEXT);
-            y += h + 26.0 * s;
-        });
-    }
-    if a.tip && let Some(i) = items.iter().find(|i| Some(i.id) == a.hover && !i.tip.is_empty()) {
-        let (w, _) = p.measure(i.tip, 12.0 * s, Align::Left, 400.0 * s);
-        let (w, h) = (w + 18.0 * s, 28.0 * s);
-        let y = if i.r.y < b.win.1 / 2.0 { i.r.y + i.r.h + 6.0 * s } else { i.r.y - h - 6.0 * s };
-        let r = R::new((i.r.x + i.r.w / 2.0 - w / 2.0).clamp(4.0 * s, (b.win.0 - w - 4.0 * s).max(4.0 * s)), y, w, h);
-        p.fill(r, 5.0 * s, 0xFF2E_2E2E);
-        p.frame(r, 5.0 * s, s, 0x30FF_FFFF);
-        p.text(i.tip, r, 12.0 * s, Align::Centre, TEXT);
-    }
-    menus(p, a, b);
-}
-
-fn panel(p: &Painter, r: R, s: f64) {
-    for i in 1..5 { p.fill(R::new(r.x, r.y + 2.0 * s, r.w, r.h).inset(-(i as f64) * 1.5 * s), (8.0 + i as f64 * 1.5) * s, 0x1400_0000) }
-    p.fill(r, 8.0 * s, 0xFF2B_2B2B);
-    p.frame(r, 8.0 * s, s, 0x38FF_FFFF);
-}
-
-/// The right button's menu and the question for a size, over everything.
-fn menus(p: &Painter, a: &App, b: &Input) {
-    let s = b.scale;
-    if let Some(m) = &a.menu {
-        let l = bars::menu(m.at, b.win, s);
-        panel(p, l.r, s);
-        for r in &l.lines { p.fill(*r, 0.0, 0x28FF_FFFF) }
-        for &(n, r) in &l.entries {
-            if m.sel == Some(n) { p.fill(r, 5.0 * s, 0x1CFF_FFFF) }
-            if let Some((icon, name, _)) = bars::TILES.get(n) {
-                p.icon(*icon, R::new(r.x, r.y + 4.0 * s, r.w, 30.0 * s), 20.0 * s, TEXT);
-                p.text(name, R::new(r.x, r.y + 33.0 * s, r.w, 20.0 * s), 12.0 * s, Align::Centre, TEXT);
-            } else if let Some((icon, name, key, does)) = bars::ROWS[n - 4] {
-                p.icon(icon, R::new(r.x + 6.0 * s, r.y, 28.0 * s, r.h), 18.0 * s, TEXT);
-                let name = if does == bars::Does::Do(Act::Strip) && a.strip { "Hide filmstrip" } else { name };
-                let fits = !b.video || !matches!(does, bars::Does::Do(what) if for_pictures(what)) && does != bars::Does::SetAs;
-                p.text(name, R::new(r.x + 40.0 * s, r.y, 150.0 * s, r.h), 13.0 * s, Align::Left, if fits { TEXT } else { DIM });
-                p.text(key, R::new(r.x + r.w - 110.0 * s, r.y, 98.0 * s, r.h), 12.0 * s, Align::Right, DIM);
-                if !matches!(does, bars::Does::Do(_)) { p.icon(bars::INTO, R::new(r.x + r.w - 28.0 * s, r.y, 20.0 * s, r.h), 13.0 * s, DIM) }
-            }
-        }
-        if let Some((names, sel, l)) = submenu(m, &l, b) {
-            panel(p, l.r, s);
-            for &(n, r) in &l.entries {
-                if sel == Some(n) { p.fill(r, 5.0 * s, 0x1CFF_FFFF) }
-                p.text(&names[n], R::new(r.x + 12.0 * s, r.y, r.w - 20.0 * s, r.h), 13.0 * s, Align::Left, TEXT);
-            }
-        }
-    }
-    if let Some(q) = &a.resize {
-        p.fill(R::new(0.0, 0.0, b.win.0, b.win.1), 0.0, 0x9000_0000);
-        let (r, items) = bars::resize_box(b.win, s);
-        panel(p, r, s);
-        p.text("Resize image", R::new(r.x + 20.0 * s, r.y + 14.0 * s, r.w - 40.0 * s, 26.0 * s), 17.0 * s, Align::Left, TEXT);
-        for (id, i) in items {
-            let hot = q.sel == Some(id);
-            let field = match id { bars::Ask::Width => Some(0), bars::Ask::Height => Some(1), _ => None };
-            if let Some(n) = field {
-                p.text(["Width", "Height"][n], R::new(i.x, i.y - 21.0 * s, i.w, 18.0 * s), 12.0 * s, Align::Left, DIM);
-                p.fill(i, 5.0 * s, 0xFF1C_1C1C);
-                let on = q.field == n;
-                p.frame(i, 5.0 * s, if on { 2.0 } else { 1.0 } * s, if on { ACCENT } else { 0x40FF_FFFF });
-                let inside = R::new(i.x + 12.0 * s, i.y, i.w - 40.0 * s, i.h);
-                let (w, _) = p.measure(&q.text[n], 14.0 * s, Align::Left, inside.w);
-                if on && q.fresh { p.fill(R::new(inside.x - 2.0 * s, i.y + 8.0 * s, w + 4.0 * s, i.h - 16.0 * s), 2.0 * s, 0x70E8_622F) }
-                else if on { p.fill(R::new(inside.x + w + s, i.y + 9.0 * s, 1.5 * s, i.h - 18.0 * s), 0.0, TEXT) }
-                p.text(&q.text[n], inside, 14.0 * s, Align::Left, TEXT);
-                p.text("px", R::new(i.x + i.w - 32.0 * s, i.y, 22.0 * s, i.h), 12.0 * s, Align::Right, DIM);
-                continue;
-            }
-            let save = id == bars::Ask::Save;
-            let back = if save && q.size().is_none() { 0x20FF_FFFF } else if save { ACCENT } else if hot { 0x28FF_FFFF } else if id == bars::Ask::Link { 0 } else { 0x14FF_FFFF };
-            if back != 0 { p.fill(i, 5.0 * s, back) }
-            match id {
-                bars::Ask::Link => p.icon(bars::LINKED[q.linked as usize], i, 18.0 * s, if q.linked { ACCENT } else { DIM }),
-                bars::Ask::Percent(n) => p.text(&format!("{n}%"), i, 13.0 * s, Align::Centre, TEXT),
-                bars::Ask::Cancel => p.text("Cancel", i, 13.0 * s, Align::Centre, TEXT),
-                _ => p.text("Save as…", i, 13.0 * s, Align::Centre, if q.size().is_some() { TEXT } else { DIM }),
-            }
-        }
-    }
-}
-
-/// The open second list: its names, which one is chosen, where it is.
-fn submenu<'a>(m: &'a Menu, l: &bars::Menu, b: &Input) -> Option<(&'a [String], Option<usize>, bars::Menu)> {
-    let (does, names, sel) = m.sub.as_ref()?;
-    let of = l.entries.iter().find(|e| e.0 >= 4 && bars::ROWS[e.0 - 4].is_some_and(|r| r.3 == *does))?.1;
-    Some((names, *sel, bars::submenu(of, l.r, names.len(), b.win, b.scale)))
-}
-
-fn line_on(pic: R, l: &tools::Line) -> R {
-    R::new(pic.x + l.at[0] * pic.w, pic.y + l.at[1] * pic.h, (l.at[2] - l.at[0]) * pic.w, (l.at[3] - l.at[1]) * pic.h)
-}
-
-fn crop(p: &Painter, e: &Edit, pic: R, s: f64) {
-    let c = e.crop_on(pic);
-    for r in [R::new(pic.x, pic.y, pic.w, c.y - pic.y), R::new(pic.x, c.y + c.h, pic.w, pic.y + pic.h - c.y - c.h), R::new(pic.x, c.y, c.x - pic.x, c.h), R::new(c.x + c.w, c.y, pic.x + pic.w - c.x - c.w, c.h)] {
-        p.fill(r, 0.0, 0xA010_1010);
-    }
-    p.frame(c, 0.0, 1.5 * s, 0xFFFF_FFFF);
-    if !e.cropping { return }
-    for t in [1.0 / 3.0, 2.0 / 3.0] {
-        p.fill(R::new(c.x + c.w * t, c.y, s, c.h), 0.0, 0x60FF_FFFF);
-        p.fill(R::new(c.x, c.y + c.h * t, c.w, s), 0.0, 0x60FF_FFFF);
-    }
-    let (n, w) = (12.0 * s, 4.0 * s);
-    for x in [0.0, 0.5, 1.0] { for y in [0.0, 0.5, 1.0] {
-        if (x, y) != (0.5, 0.5) { p.fill(R::new(c.x + c.w * x - if y == 0.5 { w } else { n } / 2.0, c.y + c.h * y - if x == 0.5 { w } else { n } / 2.0, if y == 0.5 { w } else { n }, if x == 0.5 { w } else { n }), 2.0 * s, 0xFFFF_FFFF) }
-    } }
-}
-
-fn slider(p: &Painter, r: R, from: f64, at: f64, hot: bool, s: f64) {
-    let (w, y) = (r.w - 16.0 * s, r.y + r.h / 2.0);
-    let x = |t: f64| r.x + 8.0 * s + t * w;
-    p.fill(R::new(r.x + 8.0 * s, y - 2.0 * s, w, 4.0 * s), 2.0 * s, 0x50FF_FFFF);
-    p.fill(R::new(x(from.min(at)), y - 2.0 * s, (from - at).abs() * w, 4.0 * s), 2.0 * s, ACCENT);
-    let d = if hot { 8.0 } else { 7.0 } * s;
-    p.fill(R::new(x(at) - d, y - d, 2.0 * d, 2.0 * d), d, 0xFF45_4545);
-    p.fill(R::new(x(at) - d / 2.0, y - d / 2.0, d, d), d / 2.0, ACCENT);
-}
-
-fn item(p: &Painter, a: &App, b: &Input, i: &Item) {
-    let s = b.scale;
-    let hot = a.hover == Some(i.id) || a.pressed == Some(i.id);
-    let act = match i.id {
-        Id::Zoom => {
-            let at = a.size().map_or(0.0, |z| bars::zoom_to_slider(a.view.place(z, a.win()).0, view::fit(z, a.win()), view::MOST_ZOOM));
-            return slider(p, i.r, 0.0, at, hot, s);
-        }
-        Id::Seek => {
-            let at = a.pulled.unwrap_or_else(|| a.video.as_ref().map_or(0.0, |v| (v.time() / v.length().max(0.001)).clamp(0.0, 1.0)));
-            return slider(p, i.r, 0.0, at, hot, s);
-        }
-        Id::Volume => return slider(p, i.r, 0.0, if a.muted { 0.0 } else { a.volume }, hot, s),
-        Id::Clock => {
-            let (at, all) = a.video.as_ref().map_or((0.0, 0.0), |v| (a.pulled.map_or_else(|| v.time(), |t| t * v.length()), v.length()));
-            return p.text(&format!("{} / {}", video::clock(at), video::clock(all)), i.r, 12.0 * s, Align::Centre, TEXT);
-        }
-        Id::Adjust(n) => return slider(p, i.r, 0.5, a.edit.map_or(0.5, |e| e.adjust[n] as f64 / 2.0 + 0.5), hot, s),
-        Id::Thumb(n) => {
-            match a.files.get(n).and_then(|f| thumbs::get(f)) { Some(t) => p.thumb(&t, i.r), None => p.fill(i.r, 4.0 * s, 0x18FF_FFFF) }
-            if n == a.idx { p.frame(i.r.inset(-3.0 * s), 5.0 * s, 2.5 * s, ACCENT) } else if hot { p.frame(i.r, 2.0 * s, 1.5 * s, 0x90FF_FFFF) }
-            return;
-        }
-        Id::Do(act) => act,
-    };
-    let on = match act {
-        Act::Strip => a.strip, Act::Loop => a.looped, Act::Info => a.info, Act::Text => a.lines.is_some(), Act::Crop => a.edit.is_some_and(|e| e.cropping), _ => false,
-    };
-    let back = if act == Act::Save { ACCENT } else if a.pressed == Some(i.id) { 0x30FF_FFFF } else if on { 0x28FF_FFFF } else if hot { 0x1CFF_FFFF } else if !i.label.is_empty() || act == Act::ZoomMenu { 0x0EFF_FFFF } else { 0 };
-    if back != 0 { p.fill(i.r, 5.0 * s, back) }
-    if on { p.fill(R::new(i.r.x + i.r.w / 2.0 - 8.0 * s, i.r.y + i.r.h - 3.0 * s, 16.0 * s, 3.0 * s), 1.5 * s, ACCENT) }
-    if act == Act::ZoomMenu {
-        let z = a.size().map_or(1.0, |z| a.view.place(z, a.win()).0);
-        p.text(&format!("{:.0}%", z * 100.0), R::new(i.r.x + 6.0 * s, i.r.y, 46.0 * s, i.r.h), 12.0 * s, Align::Centre, TEXT);
-        return p.icon(bars::CARET, R::new(i.r.x + i.r.w - 26.0 * s, i.r.y, 20.0 * s, i.r.h), 11.0 * s, DIM);
-    }
-    let icon = match act {
-        Act::Play => Some(a.video.as_ref().map_or(bars::PLAY, |v| if v.ended() { bars::REPLAY } else if v.paused() { bars::PLAY } else { bars::PAUSE })),
-        Act::Mute if a.muted || a.volume == 0.0 => Some(bars::SILENT),
-        _ => i.icon,
-    };
-    match (icon, i.label) {
-        (Some(c), "") => p.icon(c, i.r, 20.0 * s, TEXT),
-        // the arrow of a list is behind its name
-        (Some(c), l) if act == Act::OpenWith => {
-            p.text(l, R::new(i.r.x + 12.0 * s, i.r.y, i.r.w - 38.0 * s, i.r.h), 13.0 * s, Align::Left, TEXT);
-            p.icon(c, R::new(i.r.x + i.r.w - 30.0 * s, i.r.y, 22.0 * s, i.r.h), 12.0 * s, TEXT);
-        }
-        (Some(c), l) => {
-            p.icon(c, R::new(i.r.x + 6.0 * s, i.r.y, 28.0 * s, i.r.h), 19.0 * s, TEXT);
-            p.text(l, R::new(i.r.x + 38.0 * s, i.r.y, i.r.w - 40.0 * s, i.r.h), 13.0 * s, Align::Left, TEXT);
-        }
-        (None, l) => p.text(l, i.r, 13.0 * s, Align::Centre, TEXT),
-    }
-}
-
 fn key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Act> {
     if alt { return (VIRTUAL_KEY(vk) == VK_RETURN).then_some(Act::FullScreen) }
     Some(match VIRTUAL_KEY(vk) {
@@ -827,6 +840,7 @@ fn key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Act> {
         VK_C if ctrl => if shift { Act::CopyPath } else { Act::Copy },
         VK_P if ctrl => Act::Print,
         VK_S if ctrl => Act::Save,
+        VK_O if ctrl => Act::Open,
         VK_0 | VK_NUMPAD0 => Act::Fit,
         _ if ctrl => return None,
         VK_R => if shift { Act::Left } else { Act::Right },
@@ -837,6 +851,7 @@ fn key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Act> {
         VK_HOME => Act::First,
         VK_END => Act::Last,
         VK_DELETE => Act::Delete,
+        VK_F2 => Act::Rename,
         VK_1 | VK_NUMPAD1 => Act::ActualSize,
         VK_F11 | VK_RETURN => Act::FullScreen,
         VK_F5 => Act::Slides,
@@ -853,25 +868,34 @@ fn act(hwnd: HWND, what: Act) {
     let change = |f: &dyn Fn(&mut App)| {
         APP.with_borrow_mut(|a| f(a));
         title(hwnd);
-        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        redraw(hwnd);
     };
-    let zoom = |k: f64| change(&|a| if let Some(s) = a.size() { let w = a.win(); a.view.zoom_by((w.0 / 2.0, w.1 / 2.0), k, s, w) });
+    // the same, and it is seen how the photo gets there
+    let smoothly = |f: &dyn Fn(&mut App)| change(&|a| { f(a); a.glide() });
+    let zoom = |k: f64| smoothly(&|a| if let Some(s) = a.size() { let w = a.win(); a.view.zoom_by((w.0 / 2.0, w.1 / 2.0), k, s, w) });
     let editing = APP.with_borrow(|a| a.edit.is_some());
     let edit = |f: &dyn Fn(&mut Edit)| change(&|a| if let Some(e) = &mut a.edit { f(e) });
+    match what {
+        Act::Min => return unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); },
+        Act::Max => return unsafe { let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(if IsZoomed(hwnd).as_bool() { SC_RESTORE } else { SC_MAXIMIZE } as usize), LPARAM(0)); },
+        Act::Shut => return unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
+        Act::Close if APP.with_borrow_mut(|a| a.focus.take()).is_some() => return redraw(hwnd),
+        _ => {}
+    }
     if editing {
         match what {
-            Act::Right | Act::Left => edit(&|e| e.turn(what == Act::Right)),
+            Act::Right | Act::Left => smoothly(&|a| if let Some(e) = &mut a.edit { e.turn(what == Act::Right) }),
             Act::FlipH => edit(&|e| e.flip_h()),
             Act::FlipV => edit(&|e| e.flip_v()),
             Act::Crop => edit(&|e| e.cropping = !e.cropping),
-            Act::Reset => edit(&|e| *e = Edit { cropping: e.cropping, ..Default::default() }),
+            Act::Reset => smoothly(&|a| if let Some(e) = &mut a.edit { *e = Edit { cropping: e.cropping, ..Default::default() } }),
             Act::Close | Act::Cancel | Act::Edit => leave_edit(hwnd),
             Act::Save => save(hwnd),
             Act::Copy => copy_edited(hwnd),
             Act::Closer => zoom(1.25),
             Act::Farther => zoom(0.8),
-            Act::Fit => change(&|a| a.view = View::default()),
-            Act::ActualSize => change(&|a| a.view = View { zoom: Some(1.0), off: (0.0, 0.0) }),
+            Act::Fit => smoothly(&|a| a.view = View::default()),
+            Act::ActualSize => smoothly(&|a| a.view = View { zoom: Some(1.0), ..View::default() }),
             _ => {}
         }
         return;
@@ -883,6 +907,7 @@ fn act(hwnd: HWND, what: Act) {
         Act::Mute => { let (v, m) = APP.with_borrow(|a| (a.volume, a.muted)); if m && v == 0.0 { sound(hwnd, 0.5, false) } else { sound(hwnd, v, !m) } remember() }
         Act::Loop => { APP.with_borrow_mut(|a| { a.looped = !a.looped; if let Some(v) = &a.video { v.again(a.looped && !a.slides) } }); remember(); redraw(hwnd) }
         Act::Close if APP.with_borrow(|a| a.lines.is_some()) => change(&|a| a.lines = None),
+        Act::Close if APP.with_borrow(|a| a.offer) => change(&|a| a.offer = false),
         Act::Close if full => full_screen(hwnd),
         Act::Close => unsafe { let _ = DestroyWindow(hwnd); },
         Act::FullScreen => full_screen(hwnd),
@@ -891,31 +916,43 @@ fn act(hwnd: HWND, what: Act) {
         Act::Prev => step(hwnd, -1),
         Act::First => go(hwnd, |_, _| 0),
         Act::Last => go(hwnd, |_, n| n - 1),
-        Act::ActualSize => change(&|a| a.view = View { zoom: Some(1.0), off: (0.0, 0.0) }),
-        Act::Fit => change(&|a| a.view = View::default()),
-        Act::Right | Act::Left => change(&|a| (a.turns, a.view, a.lines) = ((a.turns + if what == Act::Right { 1 } else { 3 }) % 4, View::default(), None)),
+        Act::ActualSize => smoothly(&|a| a.view = View { zoom: Some(1.0), ..View::default() }),
+        Act::Fit => smoothly(&|a| a.view = View::default()),
+        Act::Right | Act::Left => smoothly(&|a| (a.turns, a.view, a.lines) = ((a.turns + if what == Act::Right { 1 } else { 3 }) % 4, View::default(), None)),
         Act::Closer => zoom(1.25),
         Act::Farther => zoom(0.8),
-        Act::FitOrActual => change(&|a| a.view = if a.view.zoom.is_some() { View::default() } else { View { zoom: Some(1.0), off: (0.0, 0.0) } }),
         Act::Copy => copy(hwnd),
         Act::Delete => delete(hwnd),
-        Act::Strip | Act::Info => {
-            change(&|a| if what == Act::Strip { a.strip = !a.strip } else { a.info = !a.info });
+        Act::Strip | Act::Info | Act::Pin => {
+            smoothly(&|a| match what { Act::Strip => a.strip = !a.strip, Act::Info => a.info = !a.info, _ => a.pin = !a.pin });
+            if what != Act::Info { wake(hwnd) }
+            if what == Act::Pin { toast(hwnd, if APP.with_borrow(|a| a.pin) { "The controls stay, the photo fits between them" } else { "The controls go when the mouse rests" }) }
             facts(hwnd);
             remember();
         }
-        Act::More => more(hwnd),
-        Act::Smart => smart(hwnd),
-        Act::OpenWith => open_with(hwnd),
-        Act::ZoomMenu => zoom_menu(hwnd),
+        Act::More => list_at(hwnd, Act::More, Kind::More),
+        Act::OpenWith => list_at(hwnd, Act::OpenWith, Kind::With),
+        Act::ZoomMenu => list_at(hwnd, Act::ZoomMenu, Kind::Zoom),
+        Act::CutOut => think(hwnd, Tool::CutOut),
+        Act::Larger(n) => think(hwnd, Tool::Larger(n as usize)),
         Act::Text => find_text(hwnd),
+        Act::Open => {
+            com();
+            if let Some(p) = tools::ask_what(hwnd, path.as_ref().and_then(|p| p.parent())) { open(hwnd, p) }
+        }
+        Act::Rename => rename(hwnd),
+        Act::Default => ask_owners(hwnd, true),
+        Act::Settings => work(hwnd, setup::choose_default, |_, ()| {}),
+        Act::NotNow => change(&|a| a.offer = false),
+        Act::Help => if let Some((_, at)) = APP.with_borrow(|a| a.help.clone()) { unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide(at).as_ptr()), None, None, SW_SHOWNORMAL) }; },
         Act::Edit => {
             if !path.as_ref().is_some_and(|p| tools::editable(p)) { return toast(hwnd, "Animations cannot be edited here") }
             if APP.with_borrow(|a| a.pic.is_none() || a.shown.as_ref() != a.path()) { return }
             if full { full_screen(hwnd) }
-            change(&|a| (a.edit, a.view, a.lines) = (Some(Edit { turns: a.turns, ..Default::default() }), View::default(), None));
+            smoothly(&|a| (a.edit, a.view, a.lines, a.offer) = (Some(Edit { turns: a.turns, ..Default::default() }), View::default(), None, false));
+            wake(hwnd);
         }
-        Act::Crop | Act::FlipH | Act::FlipV | Act::Reset | Act::Cancel => {}
+        Act::Crop | Act::FlipH | Act::FlipV | Act::Reset | Act::Cancel | Act::Min | Act::Max | Act::Shut => {}
         Act::Save => {
             let Some((p, turns)) = path.zip(APP.with_borrow(|a| Some(a.turns))) else { return };
             com();
@@ -925,7 +962,8 @@ fn act(hwnd: HWND, what: Act) {
             if !path.as_ref().is_some_and(|p| tools::editable(p)) { return toast(hwnd, "Animations cannot be resized here") }
             if full { full_screen(hwnd) }
             change(&|a| if let (Some(full), Some(p)) = (a.size(), &a.pic) && !p.preview {
-                a.resize = Some(Resize { text: [format!("{:.0}", full.0), format!("{:.0}", full.1)], full, linked: true, field: 0, fresh: true, sel: None });
+                a.question = Some(Question::Size(Resize { text: [format!("{:.0}", full.0), format!("{:.0}", full.1)], full, linked: true, field: 0, fresh: true, sel: None }));
+                a.dim.turn(true, a.time(0.2));
             });
         }
         Act::SetLock => {
@@ -948,7 +986,7 @@ fn act(hwnd: HWND, what: Act) {
 
 /// What cannot be done with a video.
 fn for_pictures(what: Act) -> bool {
-    matches!(what, Act::Edit | Act::Smart | Act::Resize | Act::Text | Act::Print | Act::Background | Act::SetLock)
+    matches!(what, Act::Edit | Act::CutOut | Act::Larger(_) | Act::Resize | Act::Text | Act::Print | Act::Background | Act::SetLock)
 }
 
 /// Keys that mean something else while a video is shown.
@@ -972,32 +1010,37 @@ fn video_key(vk: u16, ctrl: bool, other: bool) -> Option<Play> {
 }
 
 fn leave_edit(hwnd: HWND) {
-    let changed = APP.with_borrow(|a| a.base.is_some() || a.edit.is_some_and(|e| Edit { turns: (e.turns + 4 - a.turns) % 4, ..e }.changed()));
-    if changed && unsafe { MessageBoxW(Some(hwnd), w!("Leave without saving your changes?"), PCWSTR(wide(APP_NAME).as_ptr()), MB_OKCANCEL | MB_ICONQUESTION) } != IDOK { return }
-    let made = APP.with_borrow_mut(|a| { (a.edit, a.view) = (None, View::default()); a.base.take().is_some() });
-    if made { load(hwnd) } // the file itself is shown again
-    title(hwnd);
-    redraw(hwnd);
+    surely(hwnd, |hwnd| {
+        let made = APP.with_borrow_mut(|a| { (a.edit, a.view) = (None, View::default()); a.glide(); a.base.take().is_some() });
+        if made { load(hwnd) } // the file itself is shown again
+        title(hwnd);
+        redraw(hwnd);
+    })
+}
+
+/// Goes on with `then`; first asks, when something was edited and is not saved.
+fn surely(hwnd: HWND, then: impl FnOnce(HWND) + 'static) {
+    let changed = APP.with_borrow(|a| a.edit.is_some_and(|e| a.base.is_some() || Edit { turns: (e.turns + 4 - a.turns) % 4, ..e }.changed()));
+    if !changed { return then(hwnd) }
+    // closed from the taskbar: the question has to be seen
+    unsafe { if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); } }
+    ask(hwnd, "Leave without saving?", "Your changes will be lost.", "Leave", "Stay", then)
 }
 
 /// What the AI can do with a picture.
 #[derive(Clone, Copy, PartialEq)]
 enum Tool { CutOut, Larger(usize) }
 
-fn smart(hwnd: HWND) {
-    let items = [Some("Remove background".to_string()), None, Some("Enlarge 2×".into()), Some("Enlarge 4×".into())];
-    let Some(n) = choose(hwnd, Act::Smart, &items, None) else { return };
-    think(hwnd, match n { 0 => Tool::CutOut, 2 => Tool::Larger(2), _ => Tool::Larger(4) });
+fn think(hwnd: HWND, tool: Tool) {
+    if tool == Tool::CutOut && !ai::ready() && APP.with_borrow(|a| a.pic.is_some()) {
+        return ask(hwnd, "Get what is needed for this?", "Removing backgrounds needs a model of 170 MB, once, from github.com. Your pictures stay on this computer: only the model is fetched.", "Get it", "Cancel", move |hwnd| think_on(hwnd, tool, true));
+    }
+    think_on(hwnd, tool, false);
 }
 
-fn think(hwnd: HWND, tool: Tool) {
+fn think_on(hwnd: HWND, tool: Tool, fetch: bool) {
     let Some((path, turns)) = APP.with_borrow(|a| a.path().filter(|p| a.shown.as_ref() == Some(*p) && a.pic.is_some()).map(|p| (p.clone(), a.turns))) else { return };
     if !tools::editable(&path) { return toast(hwnd, "Animations cannot be edited here") }
-    let fetch = tool == Tool::CutOut && !ai::ready();
-    if fetch {
-        let q = w!("Removing backgrounds needs a model of 170 MB. Fetch it now, once, from github.com?\n\nYour pictures stay on this computer: only the model is downloaded.");
-        if unsafe { MessageBoxW(Some(hwnd), q, PCWSTR(wide(APP_NAME).as_ptr()), MB_OKCANCEL | MB_ICONQUESTION) } != IDOK { return }
-    }
     let job = ai::JOB.fetch_add(1, Relaxed) + 1;
     let h = hwnd.0 as isize;
     // how far it is, for the window; and whether anybody still waits
@@ -1028,7 +1071,15 @@ fn think(hwnd: HWND, tool: Tool) {
         match r {
             Ok((made, pic)) => {
                 if APP.with_borrow(|a| a.windowed.is_some()) { full_screen(hwnd) }
-                APP.with_borrow_mut(|a| (a.base, a.pic, a.turns, a.edit, a.view, a.lines, a.drag) = (Some(Arc::new(made)), Some(Arc::new(pic)), 0, Some(Edit::default()), View::default(), None, None));
+                APP.with_borrow_mut(|a| {
+                    // what was made begins where the photo is, and only what is different melts away on the way to the editor
+                    let (was, r) = (a.pic.take().map(|p| (p, a.turns)), a.seen());
+                    (a.base, a.pic, a.turns, a.edit, a.view, a.lines, a.hold) = (Some(Arc::new(made)), Some(Arc::new(pic)), 0, Some(Edit::default()), View::default(), None, None);
+                    if let (Some((p, turns)), true) = (was, a.pace > 0.0) { let mut f = Fade::at(true); f.turn(false, a.time(motion::MELT)); a.before = Some((p, Was::Along(turns), f)) }
+                    if let (Some(r), Some(s)) = (r, a.size()) { let (x, y) = r.middle(); a.see = Some(Flight::at(Pose { zoom: r.w / s.0, x, y, turn: 0.0 })) }
+                    a.glide();
+                });
+                wake(hwnd);
                 toast(hwnd, "Save it, or copy it with Ctrl+C");
                 title(hwnd);
             }
@@ -1094,40 +1145,137 @@ fn find_text(hwnd: HWND) {
     });
 }
 
-/// A list at a button; which one was chosen. None between two items is a line.
-fn choose(hwnd: HWND, at: Act, items: &[Option<String>], ticked: Option<usize>) -> Option<usize> {
-    let (r, up) = APP.with_borrow(|a| { let b = a.bars(); b.items().into_iter().find(|i| i.id == Id::Do(at)).map(|i| (i.r, i.r.y > b.win.1 / 2.0)) })?;
-    let mut p = POINT { x: r.x as i32, y: if up { r.y } else { r.y + r.h } as i32 };
-    unsafe { let _ = ClientToScreen(hwnd, &mut p); }
-    popup(hwnd, items, ticked, p, if up { TPM_BOTTOMALIGN } else { TPM_TOPALIGN })
-}
-
-fn popup(hwnd: HWND, items: &[Option<String>], ticked: Option<usize>, p: POINT, how: TRACK_POPUP_MENU_FLAGS) -> Option<usize> {
-    unsafe {
-        let m = CreatePopupMenu().ok()?;
-        for (i, t) in items.iter().enumerate() {
-            let _ = match t {
-                Some(t) => AppendMenuW(m, MF_STRING | if ticked == Some(i) { MF_CHECKED } else { MF_UNCHECKED }, i + 1, PCWSTR(wide(t).as_ptr())),
-                None => AppendMenuW(m, MF_SEPARATOR, 0, None),
-            };
+/// The entries of a list as they are for what is shown now.
+fn rows(a: &App, kind: Kind) -> Vec<Option<Row>> {
+    let row = |icon, name: &str, key, does, on| Some(Row { icon, name: name.into(), key, does, on });
+    let video = a.bars().video;
+    let of = |all: &[bars::Entry]| {
+        let mut v: Vec<Option<Row>> = Vec::new();
+        for e in all {
+            let Some((icon, name, key, does)) = *e else { if v.last().is_some_and(Option::is_some) { v.push(None) } continue };
+            // what cannot be done with a video, or with a file that is no picture, is not there
+            if match does { Does::Do(what) => !a.can(what), Does::Sub(Kind::SetAs | Kind::Larger) => video || a.pic.is_none(), _ => false } { continue }
+            let name = match does { Does::Do(Act::Strip) if a.strip => "Hide film strip", Does::Do(Act::Strip) => "Show film strip", Does::Do(Act::Pin) if a.pin => "Hide controls by themselves", _ => name };
+            v.push(row(icon, name, key, does, false));
         }
-        let n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | how, p.x, p.y, None, hwnd, None).0 as usize;
-        let _ = DestroyMenu(m);
-        APP.with_borrow_mut(|a| (a.hover, a.pressed) = (None, None));
-        redraw(hwnd);
-        n.checked_sub(1)
+        if v.last().is_some_and(Option::is_none) { v.pop(); }
+        v
+    };
+    match kind {
+        Kind::Photo => of(&bars::PHOTO),
+        Kind::More => of(&bars::MORE),
+        Kind::SetAs => of(&bars::SET_AS),
+        Kind::Larger => of(&bars::LARGER),
+        Kind::Zoom => {
+            let mut v: Vec<_> = bars::ZOOMS.iter().map(|&(z, name, key)| row(' ', name, key, Does::Zoom(z), a.view.zoom.map_or(z == 0.0, |now| (now - z).abs() < 1e-6))).collect();
+            v.insert(1, None);
+            v
+        }
+        Kind::With => {
+            let mut v: Vec<_> = a.programs.iter().enumerate().map(|(n, p)| row(' ', &p.0, "", Does::With(n), false)).collect();
+            if !v.is_empty() { v.push(None) }
+            v.push(row(' ', "Another program…", "", Does::With(usize::MAX), false));
+            v
+        }
     }
 }
 
-fn open_with(hwnd: HWND) {
+/// Opens a list. `at_once`: asked for with the keyboard, where nobody waits for it to come.
+fn open_list(hwnd: HWND, kind: Kind, from: From, of: Option<Act>, at_once: bool) {
+    if kind == Kind::With { find_programs() }
+    if read_aloud() { return native_list(hwnd, kind, from) }
+    APP.with_borrow_mut(|a| {
+        close_list(a);
+        let mut show = Fade::default();
+        show.turn(true, if at_once { 0.0 } else { a.time(motion::SHOW) });
+        a.list = Some(List { rows: rows(a, kind), wide: kind.wide(), from, sel: None, show, sub: None, of });
+        (a.hover, a.hold) = (None, None);
+        a.tip.1.turn(false, 0.0);
+    });
+    redraw(hwnd);
+}
+
+fn find_programs() {
     let Some(p) = APP.with_borrow(|a| a.path().cloned()) else { return };
     com();
-    let programs = tools::programs(&p);
-    let mut items: Vec<_> = programs.iter().map(|p| Some(p.0.replace('&', "&&"))).collect();
-    if !items.is_empty() { items.push(None) }
-    items.push(Some("Choose another program…".into()));
-    let Some(n) = choose(hwnd, Act::OpenWith, &items, None) else { return };
-    open_in(hwnd, programs.get(n), &p);
+    let mut all = tools::programs(&p);
+    all.truncate(8);
+    APP.with_borrow_mut(|a| a.programs = all);
+}
+
+/// The list of a button; when it is open already it goes.
+fn list_at(hwnd: HWND, button: Act, kind: Kind) {
+    let at = APP.with_borrow(|a| a.bars().items().into_iter().find(|i| i.id == Id::Do(button)).map(|i| i.r));
+    if let Some(r) = at { let quick = !APP.with_borrow(|a| a.by_mouse); open_list(hwnd, kind, From::Button(r), Some(button), quick) }
+}
+
+fn close_list(a: &mut App) {
+    if let Some(mut l) = a.list.take() {
+        if l.sub.as_ref().is_some_and(|s| !s.1.show.on()) { l.sub = None }
+        l.show.turn(false, a.time(motion::GONE));
+        a.left = Some(l).filter(|l| l.show.seen());
+    }
+}
+
+/// The right button's list; for the name of the file that of the window.
+fn menu(hwnd: HWND, at: LPARAM) {
+    let (x, y) = xy(at);
+    let mut p = POINT { x, y };
+    unsafe { let _ = ScreenToClient(hwnd, &mut p); }
+    let keyboard = at.0 == -1;
+    if keyboard { p = APP.with_borrow(|a| { let r = a.bars().area(); POINT { x: (r.x + 40.0 * a.scale) as i32, y: (r.y + 64.0 * a.scale) as i32 } }) }
+    let (x, y) = (p.x as f64, p.y as f64);
+    let (ours, title) = APP.with_borrow(|a| (a.path().is_some() && a.edit.is_none() && a.question.is_none() && a.surface.is_some(), !keyboard && a.windowed.is_none() && !a.free(x, y) && y < bars::TOP * a.scale || a.files.is_empty()));
+    if title {
+        unsafe {
+            let m = GetSystemMenu(hwnd, false);
+            let n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, xy(at).0, xy(at).1, None, hwnd, None).0;
+            if n != 0 { let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(n as usize), LPARAM(0)); }
+        }
+    } else if ours && (keyboard || APP.with_borrow(|a| a.free(x, y))) { open_list(hwnd, Kind::Photo, From::Mouse(x, y), None, keyboard) }
+}
+
+/// The second list of the entry under the mouse, or of the one that was chosen with the keys; the one of another entry goes.
+fn open_sub(hwnd: HWND, keyboard: bool) {
+    let wants = APP.with_borrow(|a| a.list.as_ref().and_then(|l| {
+        let n = l.sel?;
+        let sub = match l.rows[n].as_ref()?.does { Does::Sub(k) => Some(k), _ => None };
+        (l.sub.as_ref().map(|s| s.0) != sub.map(|_| n)).then_some((n, sub))
+    }));
+    let Some((n, sub)) = wants else { return };
+    if sub == Some(Kind::With) { find_programs() }
+    APP.with_borrow_mut(|a| {
+        let (b, time) = (a.bars(), if keyboard { 0.0 } else { a.time(motion::TIP) });
+        let new = sub.map(|k| (k, rows(a, k)));
+        let Some(l) = &mut a.list else { return };
+        l.sub = new.and_then(|(k, rows)| {
+            let from = From::Row(l.laid(&b).rows[n]?);
+            let mut show = Fade::default();
+            show.turn(true, time);
+            Some((n, Box::new(List { rows, wide: k.wide(), from, sel: None, show, sub: None, of: None })))
+        });
+    });
+    redraw(hwnd);
+}
+
+/// An entry was chosen.
+fn chosen(hwnd: HWND, does: Does) {
+    match does {
+        Does::Do(what) => act(hwnd, what),
+        Does::Sub(_) => {}
+        Does::Zoom(z) => {
+            APP.with_borrow_mut(|a| {
+                if z == 0.0 { a.view = View::default() } else if let Some(s) = a.size() { let w = a.win(); a.view.zoom_to((w.0 / 2.0, w.1 / 2.0), z, s, w) }
+                a.glide();
+            });
+            title(hwnd);
+            redraw(hwnd);
+        }
+        Does::With(n) => if let Some(p) = APP.with_borrow(|a| a.path().cloned()) {
+            let programs = APP.with_borrow_mut(|a| std::mem::take(&mut a.programs));
+            open_in(hwnd, programs.get(n), &p);
+        },
+    }
 }
 
 /// None: the user is asked for a program.
@@ -1141,56 +1289,282 @@ fn open_in(hwnd: HWND, program: Option<&(String, IAssocHandler)>, p: &Path) {
     unsafe { let _ = SHOpenWithDialog(Some(hwnd), &info); }
 }
 
-fn zoom_menu(hwnd: HWND) {
-    const STEPS: [f64; 7] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
-    let mut items = vec![Some("Fit to window\t0".to_string()), None];
-    items.extend(STEPS.iter().map(|z| Some(format!("{:.0}%", z * 100.0))));
-    let now = APP.with_borrow(|a| a.view.zoom.map_or(Some(0), |z| STEPS.iter().position(|s| (s - z).abs() < 1e-6).map(|i| i + 2)));
-    let Some(n) = choose(hwnd, Act::ZoomMenu, &items, now) else { return };
-    APP.with_borrow_mut(|a| if n == 0 { a.view = View::default() } else if let Some(s) = a.size() {
-        let w = a.win();
-        a.view.zoom_to((w.0 / 2.0, w.1 / 2.0), STEPS[n - 2], s, w);
+/// The same list as one of Windows' own.
+fn native_list(hwnd: HWND, kind: Kind, from: From) {
+    fn fill(a: &App, kind: Kind, all: &mut Vec<Does>) -> Option<HMENU> {
+        let m = unsafe { CreatePopupMenu() }.ok()?;
+        for r in rows(a, kind) {
+            let _ = unsafe { match r {
+                None => AppendMenuW(m, MF_SEPARATOR, 0, None),
+                Some(r) => {
+                    let text = wide(format!("{}{}{}", r.name.replace('&', "&&"), if r.key.is_empty() { "" } else { "\t" }, r.key));
+                    if let Does::Sub(k) = r.does { fill(a, k, all).map_or(Ok(()), |sub| AppendMenuW(m, MF_POPUP, sub.0 as usize, PCWSTR(text.as_ptr()))) }
+                    else { all.push(r.does); AppendMenuW(m, MF_STRING | if r.on { MF_CHECKED } else { MF_UNCHECKED }, all.len(), PCWSTR(text.as_ptr())) }
+                }
+            } };
+        }
+        Some(m)
+    }
+    find_programs();
+    let mut all = Vec::new();
+    let Some(m) = APP.with_borrow(|a| fill(a, kind, &mut all)) else { return };
+    let ((x, y), how) = match from { From::Mouse(x, y) => ((x, y), TPM_TOPALIGN), From::Button(r) | From::Row(r) => ((r.x, r.y), TPM_BOTTOMALIGN) };
+    let mut p = POINT { x: x as i32, y: y as i32 };
+    let n = unsafe { let _ = ClientToScreen(hwnd, &mut p); TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | how, p.x, p.y, None, hwnd, None).0 as usize };
+    unsafe { let _ = DestroyMenu(m); }
+    if let Some(d) = n.checked_sub(1).and_then(|n| all.get(n).copied()) { chosen(hwnd, d) }
+}
+
+/// A question with two answers; `then` is done when it is yes.
+fn ask(hwnd: HWND, title: &'static str, text: &'static str, yes: &'static str, no: &'static str, then: impl FnOnce(HWND) + 'static) {
+    if read_aloud() {
+        if unsafe { MessageBoxW(Some(hwnd), PCWSTR(wide(format!("{title}\n\n{text}")).as_ptr()), PCWSTR(wide(APP_NAME).as_ptr()), MB_OKCANCEL | MB_ICONQUESTION) } == IDOK { then(hwnd) }
+        return;
+    }
+    APP.with_borrow_mut(|a| {
+        a.question = Some(Question::Ask(Ask { title, text, yes, no, then: Some(Box::new(then)), sel: None }));
+        a.dim.turn(true, a.time(0.2));
+        (a.hover, a.hold, a.focus) = (None, None, None);
     });
-    title(hwnd);
     redraw(hwnd);
 }
 
-fn more(hwnd: HWND) {
-    const ITEMS: [Option<(Act, &str)>; 5] = [Some((Act::Copy, "Copy\tCtrl+C")), Some((Act::CopyPath, "Copy as path")), Some((Act::Reveal, "Show in Explorer")), None, Some((Act::Background, "Set as desktop background"))];
-    let items: Vec<_> = ITEMS.iter().map(|i| i.map(|i| i.1.to_string())).collect();
-    if let Some(Some((what, _))) = choose(hwnd, Act::More, &items, None).map(|n| ITEMS[n]) { act(hwnd, what) }
+/// The question is answered.
+fn answered(hwnd: HWND, yes: bool) {
+    let then = APP.with_borrow_mut(|a| { a.dim.turn(false, a.time(motion::GONE)); if let Some(Question::Ask(q)) = &mut a.question { q.then.take() } else { None } });
+    redraw(hwnd);
+    if let Some(f) = then.filter(|_| yes) { f(hwnd) }
 }
 
-/// A button was clicked, or the slider or a picture of the strip pressed.
+/// While a list or a question is open, mouse and keys are for it. True: the message is dealt with.
+fn over_everything(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    let (list, size, asks) = APP.try_with(|a| a.try_borrow().map_or((false, false, false), |a| (a.list.is_some(), a.dim.on() && matches!(a.question, Some(Question::Size(_))), a.dim.on() && matches!(a.question, Some(Question::Ask(_)))))).unwrap_or_default();
+    if !list && !size && !asks { return false }
+    let (x, y) = { let (x, y) = xy(lp); (x as f64, y as f64) };
+    match msg {
+        WM_MOUSEWHEEL | WM_XBUTTONUP | WM_MOUSELEAVE => true,
+        WM_CONTEXTMENU => !list,
+        WM_SIZE => { APP.with_borrow_mut(|a| (a.list, a.left) = (None, None)); false }
+        WM_MOUSEMOVE if list => { point_at(hwnd, x, y); true }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN if list => {
+            let inside = APP.with_borrow(|a| { let b = a.bars(); a.list.as_ref().is_some_and(|l| l.laid(&b).r.has(x, y) || l.sub.as_ref().is_some_and(|s| s.1.laid(&b).r.has(x, y))) });
+            if !inside { APP.with_borrow_mut(close_list); redraw(hwnd) }
+            true
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP if list => {
+            point_at(hwnd, x, y);
+            let does = APP.with_borrow(|a| a.list.as_ref().and_then(|l| match &l.sub { Some((_, s)) if s.sel.is_some() => s.rows[s.sel?].as_ref(), _ => l.rows[l.sel?].as_ref() }.map(|r| r.does)));
+            // the button that opened it is let go outside: nothing is chosen yet
+            if let Some(d) = does.filter(|d| !matches!(d, Does::Sub(_))) { APP.with_borrow_mut(close_list); redraw(hwnd); chosen(hwnd, d) }
+            true
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if list => { list_key(hwnd, VIRTUAL_KEY(wp.0 as u16)); true }
+        WM_MOUSEMOVE => {
+            APP.with_borrow_mut(|a| { let b = a.bars(); match &mut a.question {
+                Some(Question::Size(q)) => q.sel = bars::resize_box(b.win, b.scale).1.into_iter().find(|i| i.1.has(x, y)).map(|i| i.0),
+                Some(Question::Ask(q)) => q.sel = draw::answers(q, &b).iter().position(|r| r.has(x, y)).map(|n| n == 0),
+                None => {}
+            } });
+            redraw(hwnd);
+            true
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => true,
+        WM_LBUTTONUP if asks => {
+            let yes = APP.with_borrow(|a| { let b = a.bars(); if let Some(Question::Ask(q)) = &a.question { draw::answers(q, &b).iter().position(|r| r.has(x, y)) } else { None } });
+            if let Some(n) = yes { answered(hwnd, n == 0) }
+            true
+        }
+        WM_LBUTTONUP => {
+            let id = APP.with_borrow(|a| { let b = a.bars(); bars::resize_box(b.win, b.scale).1.into_iter().find(|i| i.1.has(x, y)).map(|i| i.0) });
+            if let Some(id) = id { answer(hwnd, id) }
+            true
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if asks => {
+            match VIRTUAL_KEY(wp.0 as u16) {
+                VK_ESCAPE => answered(hwnd, false),
+                VK_RETURN | VK_SPACE => { let yes = APP.with_borrow(|a| if let Some(Question::Ask(q)) = &a.question { q.sel != Some(false) } else { false }); answered(hwnd, yes) }
+                VK_TAB | VK_LEFT | VK_RIGHT => { APP.with_borrow_mut(|a| if let Some(Question::Ask(q)) = &mut a.question { q.sel = Some(q.sel == Some(false)) }); redraw(hwnd) }
+                _ => {}
+            }
+            true
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let k = VIRTUAL_KEY(wp.0 as u16);
+            match k {
+                VK_ESCAPE => answer(hwnd, bars::Ask::Cancel),
+                VK_RETURN => answer(hwnd, bars::Ask::Save),
+                _ => APP.with_borrow_mut(|a| if let Some(Question::Size(q)) = &mut a.question {
+                    let digit = match k.0 { n @ 0x30..=0x39 => Some(n - 0x30), n @ 0x60..=0x69 => Some(n - 0x60), _ => None };
+                    if k == VK_TAB { (q.field, q.fresh) = (1 - q.field, true); return }
+                    if digit.is_none() && k != VK_BACK { return }
+                    if std::mem::replace(&mut q.fresh, false) { q.text[q.field].clear() } else if digit.is_none() { q.text[q.field].pop(); }
+                    if let Some(d) = digit && q.text[q.field].len() < 5 && (d > 0 || !q.text[q.field].is_empty()) { q.text[q.field].push((b'0' + d as u8) as char) }
+                    q.follow();
+                }),
+            }
+            redraw(hwnd);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The mouse is over this point of an open list.
+fn point_at(hwnd: HWND, x: f64, y: f64) {
+    let moved = APP.with_borrow_mut(|a| {
+        let b = a.bars();
+        let Some(l) = &mut a.list else { return false };
+        let at = |l: &List| l.laid(&b).rows.iter().position(|r| r.is_some_and(|r| r.has(x, y)));
+        if let Some((_, s)) = &mut l.sub && s.laid(&b).r.has(x, y) { let now = at(s); return std::mem::replace(&mut s.sel, now) != now }
+        let now = at(l);
+        let was = l.sub.as_mut().and_then(|s| s.1.sel.take());
+        // on the way to the second list its entry stays chosen
+        let moved = now != l.sel && (now.is_some() || l.sub.is_none());
+        if moved { l.sel = now }
+        moved || was.is_some()
+    });
+    if moved { open_sub(hwnd, false); redraw(hwnd) }
+}
+
+fn list_key(hwnd: HWND, k: VIRTUAL_KEY) {
+    enum Next { Nothing, Close, Sub, Choose(Does) }
+    let next = APP.with_borrow_mut(|a| {
+        let Some(l) = &mut a.list else { return Next::Nothing };
+        let inner = l.sub.as_ref().is_some_and(|s| s.1.sel.is_some());
+        let step = |l: &mut List, down: bool| {
+            let all: Vec<usize> = (0..l.rows.len()).filter(|n| l.rows[*n].is_some()).collect();
+            let at = l.sel.and_then(|s| all.iter().position(|n| *n == s));
+            l.sel = Some(all[match (at, down) { (None, true) => 0, (None, false) => all.len() - 1, (Some(i), true) => (i + 1) % all.len(), (Some(i), false) => (i + all.len() - 1) % all.len() }]);
+        };
+        match k {
+            VK_UP | VK_DOWN => { if let (true, Some((_, s))) = (inner, &mut l.sub) { step(s, k == VK_DOWN); return Next::Nothing } step(l, k == VK_DOWN); Next::Sub }
+            VK_ESCAPE | VK_LEFT if inner => { if let Some((_, s)) = &mut l.sub { s.sel = None } Next::Nothing }
+            VK_ESCAPE => Next::Close,
+            VK_RIGHT | VK_RETURN | VK_SPACE if !inner && l.sub.is_some() => { if let Some((_, s)) = &mut l.sub { step(s, true) } Next::Nothing }
+            VK_RETURN | VK_SPACE => {
+                let r = if let (true, Some((_, s))) = (inner, &l.sub) { s.sel.and_then(|n| s.rows[n].as_ref()) } else { l.sel.and_then(|n| l.rows[n].as_ref()) };
+                r.map_or(Next::Nothing, |r| Next::Choose(r.does))
+            }
+            _ => Next::Nothing,
+        }
+    });
+    match next {
+        Next::Nothing => {}
+        Next::Close => APP.with_borrow_mut(close_list),
+        Next::Sub => open_sub(hwnd, true),
+        Next::Choose(d) => { APP.with_borrow_mut(close_list); chosen(hwnd, d) }
+    }
+    redraw(hwnd);
+}
+
+/// A button or field of the question for a size.
+fn answer(hwnd: HWND, id: bars::Ask) {
+    use bars::Ask::*;
+    let done = APP.with_borrow_mut(|a| {
+        let Some(Question::Size(q)) = &mut a.question else { return None };
+        match id {
+            Width => (q.field, q.fresh) = (0, true),
+            Height => (q.field, q.fresh) = (1, true),
+            Link => { q.linked = !q.linked; q.follow() }
+            Percent(p) => q.percent(p),
+            Cancel => a.dim.turn(false, a.time(motion::GONE)),
+            Save => return q.size(),
+        }
+        None
+    });
+    redraw(hwnd);
+    let (Some(size), Some((from, turns))) = (done, APP.with_borrow(|a| a.path().cloned().map(|p| (p, a.turns)))) else { return };
+    com();
+    let Some(to) = tools::ask_where(hwnd, &from, &format!(" {}x{}", size.0, size.1), false) else { return };
+    APP.with_borrow_mut(|a| a.dim.turn(false, 0.0));
+    save_as(hwnd, from, to, Edit { turns, ..Default::default() }, Some(size), None);
+}
+
+/// Lets the user write a new name where the old one stands in the card. The field is one of Windows' own: it knows every script, and how to paste.
+fn rename(hwnd: HWND) {
+    // the card has to be there first
+    if !APP.with_borrow(|a| a.info) { act(hwnd, Act::Info) }
+    APP.with_borrow_mut(|a| if a.edit.is_none() { (a.side, a.smooth) = (Fade::at(a.info), None) });
+    let Some((name, r, s)) = APP.with_borrow(|a| a.path().filter(|_| a.edit.is_none() && a.renaming.is_none()).and_then(|p| p.file_name()).map(|n| (n.to_os_string(), a.name_at.get(), a.bars().scale))) else { return };
+    if r.w == 0.0 { paint(hwnd) }
+    let r = if r.w == 0.0 { APP.with_borrow(|a| a.name_at.get()) } else { r };
+    if r.w == 0.0 { return }
+    let mut p = POINT { x: r.x as i32, y: r.y as i32 };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut p);
+        let text = wide(&name);
+        let Ok(e) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("EDIT"), PCWSTR(text.as_ptr()), WS_POPUP | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32), p.x, p.y, r.w as i32, r.h as i32, Some(hwnd), None, None, None) else { return };
+        let font = CreateFontW(-(crate::look::TEXT * s).round() as i32, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+        SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        // the ending stays unless it is meant
+        let stem = Path::new(&name).file_stem().map_or(0, |s| wide(s).len() - 1);
+        SendMessageW(e, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
+        APP.with_borrow_mut(|a| a.renaming = Some(e));
+        let _ = SetFocus(Some(e));
+    }
+    redraw(hwnd);
+}
+
+/// Enter and Esc in that field. True: dealt with.
+fn rename_key(m: &MSG) -> bool {
+    if m.message != WM_KEYDOWN || APP.with_borrow(|a| a.renaming) != Some(m.hwnd) { return false }
+    let k = VIRTUAL_KEY(m.wParam.0 as u16);
+    if k != VK_RETURN && k != VK_ESCAPE { return false }
+    if let Ok(parent) = unsafe { GetWindow(m.hwnd, GW_OWNER) } { renamed(parent, k == VK_RETURN) }
+    true
+}
+
+/// The field is left: with the new name, or with everything as it was.
+fn renamed(hwnd: HWND, keep: bool) {
+    let Some(e) = APP.with_borrow_mut(|a| a.renaming.take()) else { return };
+    let mut b = [0u16; 520];
+    let name = unsafe {
+        let n = GetWindowTextW(e, &mut b) as usize;
+        let font = HGDIOBJ(SendMessageW(e, WM_GETFONT, None, None).0 as _);
+        let _ = DestroyWindow(e);
+        let _ = DeleteObject(font);
+        let _ = SetFocus(Some(hwnd));
+        String::from_utf16_lossy(&b[..n])
+    };
+    redraw(hwnd);
+    let Some(from) = APP.with_borrow(|a| a.path().cloned()).filter(|p| keep && p.file_name().is_some_and(|n| *n != *name)) else { return };
+    // a video that plays is in use
+    let video = APP.with_borrow_mut(|a| a.video.take());
+    let was = video.is_some();
+    drop(video);
+    match tools::rename(&from, &name) {
+        Ok(to) => { thumbs::forget(Some(&to)); toast(hwnd, format!("Renamed to {}", to.file_name().unwrap_or_default().to_string_lossy())); open(hwnd, to) }
+        Err(e) => { toast(hwnd, e); if was { load(hwnd) } }
+    }
+}
+
+/// A button was clicked, or a picture of the strip.
 fn pressed(hwnd: HWND, id: Id) {
+    if let Id::Do(what) = id && !APP.with_borrow(|a| a.can(what)) { return }
+    APP.with_borrow_mut(|a| a.by_mouse = true);
     match id {
         Id::Do(what) => act(hwnd, what),
         Id::Thumb(n) => go(hwnd, |_, len| n.min(len - 1)),
-        Id::Zoom | Id::Adjust(_) | Id::Seek | Id::Volume | Id::Clock => {}
+        Id::Way => act(hwnd, Act::Reveal),
+        Id::Hide => act(hwnd, Act::Info),
+        Id::Adjust(_) | Id::Seek | Id::Volume => {}
     }
+    APP.with_borrow_mut(|a| a.by_mouse = false);
 }
 
 /// The mouse moves with a slider in its hand.
 fn slide(hwnd: HWND, id: Id, x: f64) {
     APP.with_borrow_mut(|a| {
-        let b = a.bars();
-        let Some(r) = b.items().into_iter().find(|i| i.id == id).map(|i| i.r) else { return };
-        let t = ((x - r.x - 8.0 * b.scale) / (r.w - 16.0 * b.scale)).clamp(0.0, 1.0);
-        match id {
-            Id::Seek => { a.pulled = Some(t); if let Some(v) = &mut a.video { v.seek(t * v.length(), true) } return }
-            Id::Volume => { (a.volume, a.muted) = (t, false); if let Some(v) = &a.video { v.sound(t, false) } return }
-            _ => {}
-        }
-        match (id, a.size(), &mut a.edit) {
-            (Id::Adjust(n), _, Some(e)) => { let v = (t * 2.0 - 1.0) as f32; e.adjust[n] = if v.abs() < 0.04 { 0.0 } else { v } }
-            (Id::Zoom, Some(s), _) => {
-                let w = a.win();
-                if t == 0.0 { a.view = View::default() } else { a.view.zoom_to((w.0 / 2.0, w.1 / 2.0), bars::slider_to_zoom(t, view::fit(s, w), view::MOST_ZOOM), s, w) }
-            }
+        let s = a.bars().scale;
+        let Some(r) = a.things().into_iter().find(|i| i.0 == id).map(|i| draw::way(id, i.1, s)) else { return };
+        let t = ((x - r.x - 8.0 * s) / (r.w - 16.0 * s)).clamp(0.0, 1.0);
+        match (id, &mut a.edit) {
+            (Id::Seek, _) => { a.pulled = Some(t); if let Some(v) = &mut a.video { v.seek(t * v.length(), true) } }
+            (Id::Volume, _) => { (a.volume, a.muted) = (t, false); if let Some(v) = &a.video { v.sound(t, false) } }
+            (Id::Adjust(n), Some(e)) => { let v = (t * 2.0 - 1.0) as f32; e.adjust[n] = if v.abs() < 0.04 { 0.0 } else { v } }
             _ => {}
         }
     });
-    title(hwnd);
     redraw(hwnd);
 }
 
@@ -1222,9 +1596,9 @@ fn slides(hwnd: HWND) {
     if on { return full_screen(hwnd) } // leaving it ends the show
     if n < 2 { return }
     if !full { full_screen(hwnd) }
-    APP.with_borrow_mut(|a| a.slides = true);
+    APP.with_borrow_mut(|a| { a.slides = true; a.chrome.turn(false, a.time(motion::HIDE)) });
     stay_awake(true);
-    unsafe { SetTimer(Some(hwnd), TIMER_SLIDE, SLIDE_MS, None); }
+    unsafe { SetTimer(Some(hwnd), TIMER_SLIDE, SLIDE_MS, None); SetTimer(Some(hwnd), TIMER_IDLE, 300, None); }
     neighbours();
 }
 
@@ -1235,185 +1609,6 @@ fn stop_slides(hwnd: HWND) {
         }
         stay_awake(false);
     }
-}
-
-fn menu(hwnd: HWND, at: LPARAM) {
-    let (x, y) = xy(at);
-    let mut p = POINT { x, y };
-    unsafe { let _ = ScreenToClient(hwnd, &mut p); }
-    if at.0 == -1 { p = POINT { x: 40, y: 60 } } // from the keyboard
-    APP.with_borrow_mut(|a| if a.path().is_some() && a.edit.is_none() && a.resize.is_none() && a.surface.is_some() {
-        a.menu = Some(Menu { at: (p.x as f64, p.y as f64), sel: (at.0 == -1).then_some(4), sub: None, programs: Vec::new() });
-        (a.hover, a.tip, a.drag) = (None, false, None);
-    });
-    redraw(hwnd);
-}
-
-/// Opens the second list of the chosen entry, or closes it when there is none.
-fn open_sub(hwnd: HWND) {
-    let Some((path, does, open)) = APP.with_borrow(|a| {
-        let m = a.menu.as_ref()?;
-        let does = m.sel.filter(|n| *n >= 4).and_then(|n| bars::ROWS[n - 4]).map(|r| r.3);
-        Some((a.path().cloned()?, does, m.sub.as_ref().map(|s| s.0)))
-    }) else { return };
-    if does == open { return }
-    let sub = match does {
-        Some(bars::Does::SetAs) => Some((bars::Does::SetAs, bars::SET_AS.iter().map(|s| s.0.to_string()).collect(), None)),
-        Some(bars::Does::OpenWith) => {
-            com();
-            let mut programs = tools::programs(&path);
-            programs.truncate(8);
-            let mut names: Vec<_> = programs.iter().map(|p| p.0.clone()).collect();
-            names.push("Choose another program…".into());
-            APP.with_borrow_mut(|a| if let Some(m) = &mut a.menu { m.programs = programs });
-            Some((bars::Does::OpenWith, names, None))
-        }
-        _ => None,
-    };
-    APP.with_borrow_mut(|a| if let Some(m) = &mut a.menu { m.sub = sub });
-    redraw(hwnd);
-}
-
-/// Does what is chosen in the menu.
-fn chosen(hwnd: HWND) {
-    let Some((sel, sub, programs)) = APP.with_borrow_mut(|a| {
-        let m = a.menu.as_ref()?;
-        // an entry with a list of its own stays open until something in the list is chosen
-        if m.sub.as_ref().is_some_and(|s| s.2.is_none()) { return None }
-        a.menu.take().map(|m| (m.sel, m.sub, m.programs))
-    }) else { return };
-    redraw(hwnd);
-    match (sub, sel) {
-        (Some((bars::Does::OpenWith, _, Some(n))), _) => if let Some(p) = APP.with_borrow(|a| a.path().cloned()) { open_in(hwnd, programs.get(n), &p) },
-        (Some((_, _, Some(n))), _) => act(hwnd, bars::SET_AS[n].1),
-        (_, Some(n)) if n < 4 => act(hwnd, bars::TILES[n].2),
-        (_, Some(n)) => if let Some((_, _, _, bars::Does::Do(what))) = bars::ROWS[n - 4] { act(hwnd, what) },
-        _ => {}
-    }
-}
-
-/// While the menu or the question for a size is open, mouse and keys are for it. True: the message is dealt with.
-fn over_everything(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
-    let (menu, ask) = APP.try_with(|a| a.try_borrow().map_or((false, false), |a| (a.menu.is_some(), a.resize.is_some()))).unwrap_or_default();
-    if !menu && !ask { return false }
-    let (x, y) = { let (x, y) = xy(lp); (x as f64, y as f64) };
-    match msg {
-        WM_MOUSEWHEEL | WM_XBUTTONUP | WM_MOUSELEAVE => true,
-        WM_CONTEXTMENU => ask,
-        WM_SIZE => { APP.with_borrow_mut(|a| a.menu = None); false }
-        WM_MOUSEMOVE if menu => {
-            let moved = APP.with_borrow_mut(|a| {
-                let b = a.bars();
-                let Some(m) = &mut a.menu else { return false };
-                let l = bars::menu(m.at, b.win, b.scale);
-                if let Some((_, was, s)) = submenu(m, &l, &b) && s.r.has(x, y) {
-                    let now = s.entries.iter().find(|e| e.1.has(x, y)).map(|e| e.0);
-                    if let Some(sub) = &mut m.sub { sub.2 = now }
-                    return now != was;
-                }
-                let now = l.entries.iter().find(|e| e.1.has(x, y)).map(|e| e.0);
-                if let Some(sub) = &mut m.sub { sub.2 = None }
-                // on the way to the second list its entry stays chosen
-                let moved = now != m.sel && (now.is_some() || m.sub.is_none());
-                if moved { m.sel = now }
-                moved
-            });
-            if moved { open_sub(hwnd); redraw(hwnd) }
-            true
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN if menu => {
-            let inside = APP.with_borrow(|a| {
-                let b = a.bars();
-                a.menu.as_ref().is_some_and(|m| { let l = bars::menu(m.at, b.win, b.scale); l.r.has(x, y) || submenu(m, &l, &b).is_some_and(|s| s.2.r.has(x, y)) })
-            });
-            if !inside { APP.with_borrow_mut(|a| a.menu = None); redraw(hwnd) }
-            true
-        }
-        WM_LBUTTONUP if menu => { over_everything(hwnd, WM_MOUSEMOVE, wp, lp); chosen(hwnd); true }
-        WM_KEYDOWN | WM_SYSKEYDOWN if menu => {
-            let k = VIRTUAL_KEY(wp.0 as u16);
-            match k {
-                VK_ESCAPE | VK_LEFT if APP.with_borrow(|a| a.menu.as_ref().is_some_and(|m| m.sub.as_ref().is_some_and(|s| s.2.is_some()))) => APP.with_borrow_mut(|a| if let Some(s) = a.menu.as_mut().and_then(|m| m.sub.as_mut()) { s.2 = None }),
-                VK_ESCAPE => APP.with_borrow_mut(|a| a.menu = None),
-                VK_RIGHT | VK_RETURN | VK_SPACE if APP.with_borrow(|a| a.menu.as_ref().is_some_and(|m| m.sub.as_ref().is_some_and(|s| s.2.is_none()))) => APP.with_borrow_mut(|a| if let Some(s) = a.menu.as_mut().and_then(|m| m.sub.as_mut()) { s.2 = Some(0) }),
-                VK_RETURN | VK_SPACE => chosen(hwnd),
-                VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
-                    APP.with_borrow_mut(|a| if let Some(m) = &mut a.menu {
-                        if let Some((_, names, Some(n))) = &mut m.sub {
-                            if k == VK_DOWN { *n = (*n + 1) % names.len() } else if k == VK_UP { *n = (*n + names.len() - 1) % names.len() }
-                            return;
-                        }
-                        let all: Vec<usize> = (0..4).chain((0..bars::ROWS.len()).filter(|i| bars::ROWS[*i].is_some()).map(|i| i + 4)).collect();
-                        let at = m.sel.and_then(|s| all.iter().position(|n| *n == s));
-                        let (down, tile) = (k == VK_DOWN || k == VK_RIGHT, at.is_some_and(|i| i < 4));
-                        m.sel = Some(all[match at {
-                            None => 4,
-                            Some(_) if tile && k == VK_DOWN => 4,
-                            Some(_) if tile && k == VK_UP => all.len() - 1,
-                            Some(i) if down => (i + 1) % all.len(),
-                            Some(i) => (i + all.len() - 1) % all.len(),
-                        }]);
-                    });
-                    open_sub(hwnd);
-                }
-                _ => {}
-            }
-            redraw(hwnd);
-            true
-        }
-        WM_MOUSEMOVE => {
-            APP.with_borrow_mut(|a| { let b = a.bars(); if let Some(q) = &mut a.resize { q.sel = bars::resize_box(b.win, b.scale).1.into_iter().find(|i| i.1.has(x, y)).map(|i| i.0) } });
-            redraw(hwnd);
-            true
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => true,
-        WM_LBUTTONUP => {
-            let id = APP.with_borrow(|a| { let b = a.bars(); bars::resize_box(b.win, b.scale).1.into_iter().find(|i| i.1.has(x, y)).map(|i| i.0) });
-            if let Some(id) = id { answer(hwnd, id) }
-            true
-        }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let k = VIRTUAL_KEY(wp.0 as u16);
-            match k {
-                VK_ESCAPE => answer(hwnd, bars::Ask::Cancel),
-                VK_RETURN => answer(hwnd, bars::Ask::Save),
-                _ => APP.with_borrow_mut(|a| if let Some(q) = &mut a.resize {
-                    let digit = match k.0 { n @ 0x30..=0x39 => Some(n - 0x30), n @ 0x60..=0x69 => Some(n - 0x60), _ => None };
-                    if k == VK_TAB { (q.field, q.fresh) = (1 - q.field, true); return }
-                    if digit.is_none() && k != VK_BACK { return }
-                    if std::mem::replace(&mut q.fresh, false) { q.text[q.field].clear() } else if digit.is_none() { q.text[q.field].pop(); }
-                    if let Some(d) = digit && q.text[q.field].len() < 5 && (d > 0 || !q.text[q.field].is_empty()) { q.text[q.field].push((b'0' + d as u8) as char) }
-                    q.follow();
-                }),
-            }
-            redraw(hwnd);
-            true
-        }
-        _ => false,
-    }
-}
-
-/// A button or field of the question for a size.
-fn answer(hwnd: HWND, id: bars::Ask) {
-    use bars::Ask::*;
-    let done = APP.with_borrow_mut(|a| {
-        let q = a.resize.as_mut()?;
-        match id {
-            Width => (q.field, q.fresh) = (0, true),
-            Height => (q.field, q.fresh) = (1, true),
-            Link => { q.linked = !q.linked; q.follow() }
-            Percent(p) => q.percent(p),
-            Cancel => a.resize = None,
-            Save => return q.size(),
-        }
-        None
-    });
-    redraw(hwnd);
-    let (Some(size), Some((from, turns))) = (done, APP.with_borrow(|a| a.path().cloned().map(|p| (p, a.turns)))) else { return };
-    com();
-    let Some(to) = tools::ask_where(hwnd, &from, &format!(" {}x{}", size.0, size.1), false) else { return };
-    APP.with_borrow_mut(|a| a.resize = None);
-    save_as(hwnd, from, to, Edit { turns, ..Default::default() }, Some(size), None);
 }
 
 fn com() {
@@ -1454,9 +1649,11 @@ fn delete(hwnd: HWND) {
             a.files.remove(i);
             a.idx = a.idx.min(a.files.len().saturating_sub(1));
         }
-        if a.files.is_empty() { (a.pic, a.shown, a.note) = (None, None, "No pictures left in this folder".into()) }
+        if a.files.is_empty() { nothing(a, "No pictures left in this folder") }
+        a.run_film(a.by_mouse);
     });
     load(hwnd);
+    toast(hwnd, format!("{} is in the Recycle Bin", path.file_name().unwrap_or_default().to_string_lossy()));
 }
 
 /// The text that was found, or the picture (as it is turned on screen) and its file, for whoever pastes.
@@ -1543,11 +1740,155 @@ fn xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as i16 as i32, (lp.0 >> 16 & 0xFFFF) as i16 as i32)
 }
 
+/// The mouse was moved: the controls come, and go again when it rests.
+fn wake(hwnd: HWND) {
+    let new = APP.with_borrow_mut(|a| { let was = a.chrome.on(); a.chrome.turn(true, a.time(motion::SHOW)); !was });
+    unsafe { SetTimer(Some(hwnd), TIMER_IDLE, IDLE_MS, None); }
+    if new { redraw(hwnd) }
+}
+
+/// The mouse is at this point of the window, or has left it (then it is at -1, -1).
+fn moved(hwnd: HWND, x: f64, y: f64) {
+    let mut p = POINT { x: x as i32, y: y as i32 };
+    unsafe { let _ = ClientToScreen(hwnd, &mut p); }
+    // Windows also says so when only something under it has changed
+    if x >= 0.0 && APP.with_borrow_mut(|a| std::mem::replace(&mut a.still, (p.x, p.y)) != (p.x, p.y)) { wake(hwnd) }
+    if let Some(id) = APP.with_borrow(|a| a.pressed).filter(|i| i.is_slider()) { return slide(hwnd, id, x) }
+    let now = Instant::now();
+    let (again, wait, cursor) = APP.with_borrow_mut(|a| {
+        let before = std::mem::replace(&mut a.mouse, (x, y));
+        let id = a.under(x, y);
+        let over = id != a.hover;
+        let mut again = over || (a.lines.is_some() && before != a.mouse);
+        let mut wait = false;
+        if over {
+            a.hover = id;
+            if let Some(id) = id && a.hot(id) == 0.0 { a.hots.push((id, Fade::default())) }
+            // the first name waits a little, those after it are there at once
+            let named = id.filter(|id| draw::named(a, *id).is_some());
+            let quick = a.tip.1.on() || a.tipped.is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+            if a.tip.1.on() { a.tipped = Some(now) }
+            a.tip.1.turn(false, 0.0);
+            if let Some(id) = named { if quick { a.tip = (Some(id), Fade::at(true)) } else { wait = true } }
+        }
+        let (scale, place, size, w) = (a.bars().scale, a.seen(), a.size(), a.win());
+        let mut cursor = None;
+        if let (Some(e), Some(pic)) = (&mut a.edit, place) && e.cropping && id.is_none() {
+            cursor = match if a.grab.is_some() { e.grab } else { e.sides(pic, x, y, 12.0 * scale) } { 1 | 4 => Some(IDC_SIZEWE), 2 | 8 => Some(IDC_SIZENS), 3 | 12 => Some(IDC_SIZENWSE), 6 | 9 => Some(IDC_SIZENESW), 15 => Some(IDC_SIZEALL), _ => None };
+            if let Some((px, py)) = a.grab {
+                e.drag((x - px) / pic.w, (y - py) / pic.h);
+                a.grab = Some((x, y));
+                return (true, wait, cursor);
+            }
+        }
+        if let (Some(h), Some(s), Some(see)) = (&mut a.hold, size, a.see) {
+            h.hand.moved((x, y), now);
+            let at = match h.at { Some(at) => at, None => {
+                if (x - h.from.0).hypot(y - h.from.1) < 4.0 * scale { return (again, wait, cursor) }
+                // the hand takes it where it is, also out of a movement; a click alone stops nothing
+                let p = see.now();
+                if !see.there() { a.view.zoom = Some(p.zoom) }
+                h.from = (x, y);
+                *h.at.insert((p.x, p.y))
+            } };
+            let r = a.bars().area();
+            let (want, h_from) = ((at.0 - r.middle().0, at.1 - r.middle().1), a.hold.as_ref().map_or((x, y), |h| h.from));
+            let want = (want.0 + x - h_from.0, want.1 + y - h_from.1);
+            a.view.off = want;
+            a.view.pan((0.0, 0.0), s, w);
+            // with the hand, and softer and softer past its edge
+            a.pull = if a.calm { (0.0, 0.0) } else { (motion::soft(want.0 - a.view.off.0, w.0), motion::soft(want.1 - a.view.off.1, w.1)) };
+            again = true;
+        }
+        (again, wait, cursor)
+    });
+    unsafe {
+        if wait { SetTimer(Some(hwnd), TIMER_TIP, 600, None); }
+        if let Some(c) = cursor { SetCursor(LoadCursorW(None, c).ok()); }
+    }
+    if again { redraw(hwnd) }
+}
+
+/// The left button goes down.
+fn pressed_down(hwnd: HWND, x: f64, y: f64, double: bool) {
+    let (id, free) = APP.with_borrow_mut(|a| { a.focus = None; a.tip.1.turn(false, 0.0); (a.under(x, y), a.free(x, y)) });
+    unsafe { SetCapture(hwnd); }
+    if let Some(id) = id {
+        APP.with_borrow_mut(|a| {
+            a.pressed = Some(id);
+            a.push = Some((id, Fade::default()));
+            if let (Id::Adjust(n), true, Some(e)) = (id, double, &mut a.edit) { e.adjust[n] = 0.0; a.pressed = None }
+        });
+        return if id.is_slider() && !double { slide(hwnd, id, x) } else { redraw(hwnd) };
+    }
+    if !free { return }
+    // a line of text that was found
+    let line = APP.with_borrow(|a| a.seen().and_then(|pic| a.lines.as_ref()?.iter().find(|l| draw::line_on(pic, l).has(x, y)).map(|l| l.text.clone())));
+    if let Some(t) = line { return copy_text(hwnd, &t) }
+    if double && APP.with_borrow(|a| a.video.is_some()) { return full_screen(hwnd) }
+    if double && APP.with_borrow(|a| a.edit.is_none()) {
+        APP.with_borrow_mut(|a| if let Some(s) = a.size() {
+            let (w, o) = (a.win(), a.bars().area());
+            if a.view.zoom.is_some() { a.view = View::default() } else { a.view.zoom_to((x - o.x, y - o.y), 1.0, s, w) }
+            a.glide();
+        });
+        title(hwnd);
+        return redraw(hwnd);
+    }
+    APP.with_borrow_mut(|a| {
+        let (near, pic) = (12.0 * a.bars().scale, a.seen());
+        if let (Some(e), Some(pic)) = (&mut a.edit, pic) && e.cropping { e.grab = e.sides(pic, x, y, near); if e.grab != 0 { a.grab = Some((x, y)); return } }
+        if a.pic.is_some() { a.hold = Some(Hold { from: (x, y), hand: Hand::new((x, y), Instant::now()), at: None }) }
+    });
+}
+
+/// And up again, or it was taken away (`lost`).
+fn let_go(hwnd: HWND, x: f64, y: f64, lost: bool) {
+    let mut volume = false;
+    let id = APP.with_borrow_mut(|a| {
+        a.grab = None;
+        if let Some(e) = &mut a.edit { e.grab = 0 }
+        if let Some(h) = a.hold.take() && h.at.is_some() && let Some(s) = a.size() {
+            // it runs on with the speed of the hand, and comes back when it was pulled over its edge
+            let v = if lost || a.calm { (0.0, 0.0) } else { h.hand.speed(Instant::now()) };
+            let (w, pull) = (a.bars().area(), std::mem::take(&mut a.pull));
+            a.view.pan((motion::run_on(v.0), motion::run_on(v.1)), s, (w.w, w.h));
+            let time = a.time(motion::THROW);
+            if let (Some(goal), Some(see), true) = (a.goal(), &mut a.see, time > 0.0) { see.throw(goal, time, v, pull) }
+        }
+        // let go: exactly there
+        if let (Some(t), Some(v)) = (a.pulled.take(), &mut a.video) { v.seek(t * v.length(), false) }
+        let p = a.pressed.take();
+        volume = p == Some(Id::Volume);
+        p.filter(|_| !lost && a.under(x, y) == p)
+    });
+    if !lost { unsafe { let _ = ReleaseCapture(); } }
+    redraw(hwnd);
+    if volume { remember() }
+    if let Some(id) = id { pressed(hwnd, id) }
+}
+
+/// The Tab key goes through everything that can be pressed, and what is hidden comes for it.
+fn focus(hwnd: HWND, back: bool) {
+    wake(hwnd);
+    APP.with_borrow_mut(|a| {
+        let mut all: Vec<_> = a.things().into_iter().filter(|i| match i.0 { Id::Do(what) => a.can(what), Id::Way | Id::Hide => true, _ => false }).collect();
+        // the dock first, then the cards, at last the window's own
+        let rank = |id: Id, r: R| (matches!(id, Id::Do(Act::Min | Act::Max | Act::Shut)), a.spots.borrow().iter().any(|s| s.0 == id), (r.y / 8.0) as i32, r.x as i32);
+        all.sort_by_key(|i| rank(i.0, i.1));
+        if all.is_empty() { return }
+        let at = a.focus.and_then(|f| all.iter().position(|i| i.0 == f));
+        a.focus = Some(all[match (at, back) { (None, false) => 0, (None, true) => all.len() - 1, (Some(n), false) => (n + 1) % all.len(), (Some(n), true) => (n + all.len() - 1) % all.len() }].0);
+    });
+    redraw(hwnd);
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let redraw = || unsafe { let _ = InvalidateRect(Some(hwnd), None, false); };
     let point = || { let (x, y) = xy(lp); (x as f64, y as f64) };
     unsafe {
         if over_everything(hwnd, msg, wp, lp) { return LRESULT(0) }
+        if let Some(r) = frame::proc(hwnd, msg, wp, lp) { return r }
         match msg {
             WM_PAINT => {
                 let _ = ValidateRect(Some(hwnd), None);
@@ -1556,13 +1897,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_ERASEBKGND => return if APP.with_borrow(|a| a.surface.is_some()) { LRESULT(1) } else { DefWindowProcW(hwnd, msg, wp, lp) },
             WM_SIZE => {
                 let (w, h) = xy(lp);
-                let first = APP.with_borrow_mut(|a| { a.win = (w as u32, h as u32); a.surface.is_none() });
+                renamed(hwnd, false);
+                let first = APP.with_borrow_mut(|a| {
+                    (a.win, a.large) = ((w as u32, h as u32), wp.0 as u32 == SIZE_MAXIMIZED);
+                    // on its way to be shown it has other sizes for a moment
+                    if a.surface.is_none() && w > 0 && h > 0 && IsWindowVisible(hwnd).as_bool() { a.ask_early() }
+                    a.surface.is_none()
+                });
                 title(hwnd); // a fitted picture changes its zoom with the window
                 if first { redraw() } else { paint(hwnd) }
             }
             WM_GETMINMAXINFO => {
                 let s = APP.with_borrow(|a| if a.scale > 0.0 { a.scale } else { 1.0 });
-                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: ((bars::LEAST + 18.0) * s) as i32, y: (380.0 * s) as i32 };
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: ((bars::LEAST.0 + 16.0) * s) as i32, y: ((bars::LEAST.1 + 8.0) * s) as i32 };
             }
             WM_DPICHANGED => {
                 let r = &*(lp.0 as *const RECT);
@@ -1589,11 +1936,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == TIMER_IDLE => {
                 let _ = KillTimer(Some(hwnd), TIMER_IDLE);
-                // the mouse rests in full screen: nothing but the picture
-                if APP.with_borrow_mut(|a| { let rests = a.windowed.is_some() && a.menu.is_none() && a.pressed.is_none() && !a.hover.is_some_and(|h| h != Id::Clock); if rests { a.float = false } rests }) {
-                    SetCursor(None);
-                    redraw();
-                }
+                let (rests, on) = APP.with_borrow_mut(|a| {
+                    let (rests, on) = (a.may_rest(), a.chrome.on());
+                    if rests { a.chrome.turn(false, a.time(motion::HIDE)); a.tip.1.turn(false, 0.0) }
+                    (rests, on)
+                });
+                // nothing but the photo, and no arrow on it either
+                if rests { if APP.with_borrow(|a| a.mouse.0 >= 0.0) { SetCursor(None); } redraw() } else if on { SetTimer(Some(hwnd), TIMER_IDLE, 600, None); }
             }
             WM_TIMER if wp.0 == TIMER_TOAST => {
                 let _ = KillTimer(Some(hwnd), TIMER_TOAST);
@@ -1602,7 +1951,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == TIMER_TIP => {
                 let _ = KillTimer(Some(hwnd), TIMER_TIP);
-                APP.with_borrow_mut(|a| a.tip = a.hover.is_some());
+                APP.with_borrow_mut(|a| if let Some(id) = a.hover && a.list.is_none() && a.pressed.is_none() { let t = a.time(motion::TIP); a.tip.0 = Some(id); a.tip.1.turn(true, t) });
                 redraw();
             }
             // for the checks: saves the edit under the usual name without asking; only with the trace on
@@ -1610,19 +1959,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if let Some((from, e, base)) = APP.with_borrow(|a| Some((a.path()?.clone(), a.edit?, a.base.clone()))) {
                     let to = from.with_file_name(format!("{} edited.{}", from.file_stem().unwrap_or_default().to_string_lossy(), if base.is_some() { "png" } else { "jpg" }));
                     if !to.exists() { save_as(hwnd, from, to, e, None, base) }
-                } else if let Some((from, size)) = APP.with_borrow_mut(|a| a.path().cloned().zip(a.resize.take().and_then(|q| q.size()))) {
+                } else if let Some((from, size)) = APP.with_borrow_mut(|a| a.path().cloned().zip(match a.question.take() { Some(Question::Size(q)) => q.size(), _ => None })) {
+                    APP.with_borrow_mut(|a| a.dim.turn(false, 0.0));
                     let to = from.with_file_name(format!("{} resized.jpg", from.file_stem().unwrap_or_default().to_string_lossy()));
                     if !to.exists() { save_as(hwnd, from, to, Edit::default(), Some(size), None) }
                 }
             }
             m if m == WM_APP + 21 && trace::on() => think(hwnd, match wp.0 { 0 => Tool::CutOut, n => Tool::Larger(n) }),
-            WM_MOUSELEAVE => {
-                APP.with_borrow_mut(|a| (a.hover, a.tip, a.mouse) = (None, false, (-1.0, -1.0)));
-                redraw();
+            m if m == WM_APP + 22 && trace::on() => act(hwnd, Act::Default),
+            // the checks have no real mouse: Windows says at once that it is gone
+            WM_MOUSELEAVE if !trace::on() && GetCapture() != hwnd => {
+                moved(hwnd, -1.0, -1.0);
+                // gone from the window: nobody is going to press anything
+                if APP.with_borrow(|a| a.chrome.on()) { SetTimer(Some(hwnd), TIMER_IDLE, 500, None); }
             }
             WM_SURFACE => {
                 let s = *Box::from_raw(lp.0 as *mut Surface);
-                APP.with_borrow_mut(|a| a.surface = Some(s));
+                let t = frame::time(hwnd);
+                APP.with_borrow_mut(|a| (a.surface, a.frame) = (Some(s), t));
                 let off = BOOL(0);
                 let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (&raw const off).cast(), 4);
                 redraw();
@@ -1642,10 +1996,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_TIMER if wp.0 == TIMER_GRAPHICS => start_graphics(hwnd),
             WM_TIMER if wp.0 == TIMER_SLIDE => {
                 // a video has its whole time
-                if APP.with_borrow(|a| a.drag.is_none() && a.shown.as_ref() == a.path() && a.video.as_ref().is_none_or(|v| v.paused())) { go(hwnd, |i, n| (i + 1) % n) }
+                if APP.with_borrow(|a| a.hold.is_none() && a.list.is_none() && a.question.is_none() && a.shown.as_ref() == a.path() && a.video.as_ref().is_none_or(|v| v.paused())) { go(hwnd, |i, n| (i + 1) % n) }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+                // the checks post their keys while somebody may be typing something else on the real keyboard
+                let down = |k: VIRTUAL_KEY| !trace::on() && GetKeyState(k.0 as i32) < 0;
+                let k = VIRTUAL_KEY(wp.0 as u16);
+                if k == VK_TAB && !down(VK_CONTROL) && !down(VK_MENU) { focus(hwnd, down(VK_SHIFT)); return LRESULT(0) }
+                if (k == VK_RETURN || k == VK_SPACE) && let Some(id) = APP.with_borrow(|a| a.focus) { act_on(hwnd, id); return LRESULT(0) }
                 if APP.with_borrow(|a| a.video.is_some()) && let Some(k) = video_key(wp.0 as u16, down(VK_CONTROL), down(VK_SHIFT) || down(VK_MENU)) {
                     match k {
                         Play::Do(what) => if lp.0 & 1 << 30 == 0 { act(hwnd, what) },
@@ -1671,105 +2029,52 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let (x, y) = xy(lp);
                 let mut p = POINT { x, y };
                 let _ = ScreenToClient(hwnd, &mut p);
-                let k = 1.2_f64.powf((wp.0 >> 16) as i16 as f64 / 120.0);
+                let n = (wp.0 >> 16) as i16 as f64 / 120.0;
                 let (x, y) = (p.x as f64, p.y as f64);
-                if APP.with_borrow(|a| a.bars().strip().has(x, y)) { step(hwnd, if k > 1.0 { -1 } else { 1 }); return LRESULT(0) }
-                APP.with_borrow_mut(|a| if let Some(s) = a.size() { let (w, o) = (a.win(), a.bars().area()); a.view.zoom_by((x - o.x, y - o.y), k, s, w) });
+                if APP.with_borrow(|a| a.chrome.on() && a.bars().strip().is_some_and(|r| r.has(x, y))) {
+                    let steps = APP.with_borrow_mut(|a| { a.wheel += n; let s = a.wheel.trunc(); a.wheel -= s; a.by_mouse = true; s });
+                    if steps != 0.0 { step(hwnd, -steps as isize) }
+                    APP.with_borrow_mut(|a| a.by_mouse = false);
+                    return LRESULT(0);
+                }
+                if !APP.with_borrow(|a| a.free(x, y)) { return LRESULT(0) }
+                APP.with_borrow_mut(|a| if let Some(s) = a.size() {
+                    let (w, o) = (a.win(), a.bars().area());
+                    a.view.zoom_by((x - o.x, y - o.y), 1.2_f64.powf(n), s, w);
+                    // a wheel jumps from notch to notch and is made one movement; the fine steps of a touchpad are followed as they are
+                    if n.abs() >= 1.0 { a.glide() }
+                });
                 title(hwnd);
                 redraw();
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                let (x, y) = point();
-                let (id, on) = APP.with_borrow(|a| (a.under(x, y), a.on_picture(x, y)));
-                if let Some(id) = id {
-                    SetCapture(hwnd);
-                    APP.with_borrow_mut(|a| (a.pressed, a.tip) = (Some(id), false));
-                    if id.is_slider() { slide(hwnd, id, x) } else { redraw() }
-                    return LRESULT(0);
-                }
-                if !on { return LRESULT(0) }
-                // a line of text that was found
-                let line = APP.with_borrow(|a| a.place().and_then(|(_, pic)| a.lines.as_ref()?.iter().find(|l| line_on(pic, l).has(x, y)).map(|l| l.text.clone())));
-                if let Some(t) = line { copy_text(hwnd, &t); return LRESULT(0) }
-                if msg == WM_LBUTTONDBLCLK && APP.with_borrow(|a| a.video.is_some()) { full_screen(hwnd); return LRESULT(0) }
-                if msg == WM_LBUTTONDBLCLK && APP.with_borrow(|a| a.edit.is_none()) {
-                    APP.with_borrow_mut(|a| if let Some(s) = a.size() {
-                        let (w, o) = (a.win(), a.bars().area());
-                        if a.view.zoom.is_some() { a.view = View::default() } else { a.view.zoom_to((x - o.x, y - o.y), 1.0, s, w) }
-                    });
-                    title(hwnd);
-                    redraw();
-                    return LRESULT(0);
-                }
-                SetCapture(hwnd);
-                APP.with_borrow_mut(|a| {
-                    let (near, pic) = (12.0 * a.bars().scale, a.place());
-                    if let (Some(e), Some((_, pic))) = (&mut a.edit, pic) && e.cropping { e.grab = e.sides(pic, x, y, near) }
-                    a.drag = Some((x, y));
-                });
-            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => { let (x, y) = point(); pressed_down(hwnd, x, y, msg == WM_LBUTTONDBLCLK) }
             WM_MOUSEMOVE => {
                 let (x, y) = point();
                 let mut e = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut e);
-                if APP.with_borrow_mut(|a| { let full = a.windowed.is_some() && a.mouse != (x, y); full && !std::mem::replace(&mut a.float, true) && a.video.is_some() }) { redraw() }
-                if APP.with_borrow(|a| a.windowed.is_some()) { SetTimer(Some(hwnd), TIMER_IDLE, 2500, None); }
-                if let Some(id) = APP.with_borrow(|a| a.pressed).filter(|i| i.is_slider()) { slide(hwnd, id, x); return LRESULT(0) }
-                let (moved, over, cursor) = APP.with_borrow_mut(|a| {
-                    let before = std::mem::replace(&mut a.mouse, (x, y));
-                    let id = a.under(x, y);
-                    let mut again = id != a.hover || (a.lines.is_some() && before != a.mouse);
-                    let over = id != a.hover;
-                    if over { (a.hover, a.tip) = (id, false) }
-                    let (scale, place, size, w) = (a.bars().scale, a.place(), a.size(), a.win());
-                    let mut cursor = None;
-                    if let (Some(e), Some((_, pic))) = (&mut a.edit, place) && e.cropping && id.is_none() {
-                        cursor = match if a.drag.is_some() { e.grab } else { e.sides(pic, x, y, 12.0 * scale) } { 1 | 4 => Some(IDC_SIZEWE), 2 | 8 => Some(IDC_SIZENS), 3 | 12 => Some(IDC_SIZENWSE), 6 | 9 => Some(IDC_SIZENESW), 15 => Some(IDC_SIZEALL), _ => None };
-                        if let (Some((px, py)), true) = (a.drag, e.grab != 0) {
-                            e.drag((x - px) / pic.w, (y - py) / pic.h);
-                            a.drag = Some((x, y));
-                            return (true, over, cursor);
-                        }
-                    }
-                    if let (Some((px, py)), Some(s)) = (a.drag, size) && (x, y) != (px, py) {
-                        a.drag = Some((x, y));
-                        a.view.pan((x - px, y - py), s, w);
-                        again = true;
-                    }
-                    (again, over, cursor)
-                });
-                if over { SetTimer(Some(hwnd), TIMER_TIP, 600, None); }
-                if let Some(c) = cursor { SetCursor(LoadCursorW(None, c).ok()); }
-                if moved { redraw() }
+                moved(hwnd, x, y);
             }
-            WM_LBUTTONUP => {
-                let (x, y) = point();
-                let mut volume = false;
-                let id = APP.with_borrow_mut(|a| {
-                    a.drag = None;
-                    if let Some(e) = &mut a.edit { e.grab = 0 }
-                    // let go: exactly there
-                    if let (Some(t), Some(v)) = (a.pulled.take(), &mut a.video) { v.seek(t * v.length(), false) }
-                    let p = a.pressed.take();
-                    volume = p == Some(Id::Volume);
-                    p.filter(|_| a.under(x, y) == p)
-                });
-                let _ = ReleaseCapture();
-                redraw();
-                if volume { remember() }
-                if let Some(id) = id { pressed(hwnd, id) }
-            }
-            WM_CAPTURECHANGED => APP.with_borrow_mut(|a| (a.drag, a.pressed) = (None, None)),
+            WM_LBUTTONUP => { let (x, y) = point(); let_go(hwnd, x, y, false) }
+            WM_CAPTURECHANGED => if APP.with_borrow(|a| a.hold.is_some() || a.pressed.is_some() || a.grab.is_some()) { let_go(hwnd, -1.0, -1.0, true) },
             WM_XBUTTONUP => { step(hwnd, if wp.0 >> 16 == 1 { -1 } else { 1 }); return LRESULT(1) }
             WM_CONTEXTMENU => menu(hwnd, lp),
-            WM_ACTIVATE if wp.0 & 0xFFFF == 0 => if APP.with_borrow_mut(|a| a.menu.take()).is_some() { redraw() },
+            WM_ACTIVATE => if wp.0 & 0xFFFF == 0 {
+                if APP.with_borrow_mut(|a| { let was = a.list.is_some(); close_list(a); was }) { redraw() }
+            } else if APP.with_borrow(|a| a.offer) { ask_owners(hwnd, false) } // back from Settings: what was chosen there has its tick
+            WM_SETTINGCHANGE => { let on = animated(); APP.with_borrow_mut(|a| a.calm = !on) }
+            WM_EXITSIZEMOVE | WM_DISPLAYCHANGE => { let t = frame::time(hwnd); APP.with_borrow_mut(|a| a.frame = t) }
+            WM_MOVE => renamed(hwnd, false),
+            // the field for a new name
+            WM_CTLCOLOREDIT => { let dc = HDC(wp.0 as _); SetTextColor(dc, COLORREF(0x00ED_EDED)); SetBkColor(dc, COLORREF(0x000E_0E0E)); SetDCBrushColor(dc, COLORREF(0x000E_0E0E)); return LRESULT(GetStockObject(DC_BRUSH).0 as isize) }
+            WM_COMMAND if (wp.0 >> 16) as u32 == EN_KILLFOCUS => renamed(hwnd, true),
             WM_DROPFILES => {
                 let d = HDROP(wp.0 as _);
                 let mut buf = vec![0u16; DragQueryFileW(d, 0, None) as usize + 1];
                 let n = DragQueryFileW(d, 0, Some(&mut buf)) as usize;
                 DragFinish(d);
-                if n > 0 { open(hwnd, OsString::from_wide(&buf[..n]).into()) }
+                if n > 0 { let p = OsString::from_wide(&buf[..n]).into(); surely(hwnd, |hwnd| open(hwnd, p)) }
             }
+            WM_CLOSE => surely(hwnd, |hwnd| { let _ = DestroyWindow(hwnd); }),
             WM_DESTROY => {
                 stop_slides(hwnd);
                 drop(APP.with_borrow_mut(|a| a.video.take()));
@@ -1781,6 +2086,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
     }
     LRESULT(0)
+}
+
+/// What has the focus is pressed with the keyboard.
+fn act_on(hwnd: HWND, id: Id) {
+    let what = match id { Id::Do(what) => what, Id::Way => Act::Reveal, Id::Hide => Act::Info, _ => return };
+    act(hwnd, what);
+    // it is not there any more: the next one is the first again
+    APP.with_borrow_mut(|a| if !a.things().iter().any(|t| t.0 == id) { a.focus = None });
 }
 
 #[cfg(test)]
@@ -1803,6 +2116,65 @@ mod tests {
         assert_eq!((k(VK_SPACE), k(VK_PRIOR), k(VK_R), k(VK_C)), (Some(Act::Next), Some(Act::Prev), Some(Act::Right), None));
         assert_eq!((key(VK_C.0, true, false, false), key(VK_R.0, false, true, false), key(VK_F4.0, false, false, true)), (Some(Act::Copy), Some(Act::Left), None));
         assert_eq!(key(VK_DELETE.0, false, true, false), None, "Shift+Del means for good elsewhere");
+    }
+
+    #[test]
+    fn a_video_has_only_what_can_be_done_with_it() {
+        let mut a = App { files: vec!["a.mp4".into()], strip: true, pic: Some(Arc::new(Picture::blank(900, 600))), ..Default::default() };
+        let names = |a: &App, k: Kind| rows(a, k).iter().map(|r| r.as_ref().map_or("-".into(), |r| r.name.clone())).collect::<Vec<_>>();
+        assert_eq!(names(&a, Kind::Photo), ["Copy", "Copy as path", "Save as…", "-", "Open with", "Share", "-", "Hide film strip", "Slide show", "-", "Delete"]);
+        a.files = vec!["a.jpg".into()];
+        assert_eq!((names(&a, Kind::Photo).len(), names(&a, Kind::With)), (17, vec!["Another program…".to_string()]));
+        // a file that is no picture can still be copied, renamed and deleted
+        a.pic = None;
+        assert_eq!(names(&a, Kind::Photo), ["Copy", "Copy as path", "-", "Open with", "Share", "-", "Hide film strip", "Slide show", "-", "Delete"]);
+        assert!(!a.can(Act::Edit) && !a.can(Act::Closer) && !a.can(Act::Next) && a.can(Act::Delete));
+        a.view.zoom = Some(1.0);
+        assert!(rows(&a, Kind::Zoom).iter().flatten().filter(|r| r.on).map(|r| r.name.as_str()).eq(["100%"]));
+    }
+
+    #[test]
+    fn the_photo_goes_where_it_is_wanted() {
+        let mut a = App { files: vec!["a.jpg".into()], win: (1264, 792), scale: 1.0, pace: 1.0, ..Default::default() };
+        a.info = true;
+        let wide = a.bars().area();
+        a.glide();
+        assert!(a.smooth.is_some() && wide.w == 928.0);
+        // without a picture there is nothing to move, and the wish is forgotten
+        a.advance(0.01);
+        assert!(a.smooth.is_none() && a.see.is_none() && a.side.seen());
+        for _ in 0..60 { a.advance(0.01); }
+        assert_eq!((a.side.v, a.bars().dock().x), (1.0, (928.0f64 - 712.0) / 2.0));
+        a.calm = true;
+        a.glide();
+        assert!(a.smooth.is_none());
+        // with one it flies, and what is made of it lies on it all the way, also when it was turned
+        a.calm = false;
+        a.pic = Some(Arc::new(Picture::blank(4000, 3000)));
+        a.advance(0.01);
+        let small = a.seen().unwrap();
+        a.info = false;
+        a.before = Some((Arc::new(Picture::blank(1500, 2000)), Was::Along(1), Fade::at(true)));
+        a.glide();
+        for _ in 0..5 { a.advance(0.01); }
+        let (r, (_, m, _)) = (a.seen().unwrap(), a.laid_before().unwrap());
+        assert!(r.w > small.w + 1.0 && r.w < 1055.0, "{r:?}");
+        // the corner of the one that was stored upright and is seen turned to the right: its top left is now top right
+        let (x, y) = m.at(0.0, 0.0);
+        assert!((x - r.x - r.w).abs() < 1e-6 && (y - r.y).abs() < 1e-6, "{x} {y} {r:?}");
+        for _ in 0..200 { a.advance(0.01); }
+        assert_eq!(a.seen().map(|r| (r.w, r.h)), Some((1056.0, 792.0)));
+        // to the editor and back: it is never cut off on the way
+        for edit in [Some(Edit::default()), None] {
+            a.edit = edit;
+            a.glide();
+            for n in 0..200 {
+                a.advance(0.01);
+                let (r, room) = (a.seen().unwrap(), a.room());
+                assert!(r.x >= room.x - 1.0 && r.y >= room.y - 1.0 && r.x + r.w <= room.x + room.w + 1.0 && r.y + r.h <= room.y + room.h + 1.0, "{n}: {r:?} in {room:?}");
+            }
+            assert_eq!(a.room(), a.bars().area());
+        }
     }
 
     #[test]

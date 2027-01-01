@@ -18,6 +18,7 @@ pub fn event(what: &str) {
     let born = (born.dwHighDateTime as u64) << 32 | born.dwLowDateTime as u64;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 / 100 + 116_444_736_000_000_000;
     if let Ok(mut f) = std::fs::File::options().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{:.1} {what}", now.saturating_sub(born) as f64 / 10_000.0);
+        // in one piece: other threads write too
+        let _ = f.write_all(format!("{:.1} {what}\n", now.saturating_sub(born) as f64 / 10_000.0).as_bytes());
     }
 }

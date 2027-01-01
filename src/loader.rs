@@ -17,7 +17,7 @@ const AHEAD_PIXELS: u64 = 64_000_000;
 
 /// Tells a changed file from the one that was decoded.
 type Stamp = (u64, Option<SystemTime>);
-pub type Loaded = Result<Arc<Picture>, String>;
+pub type Loaded = Result<Arc<Picture>, decode::Trouble>;
 
 #[derive(Default)]
 struct State {
@@ -241,7 +241,7 @@ fn worker() {
                         if asked { trace::event("decoded"); show_small(&path, &i, era) }
                         Picture::upload(&i, None)
                     })
-                };
+                }.map_err(|e| asked.then(|| decode::trouble(&path, &e)));
                 g = lock();
                 let Some(s) = g.as_mut() else { continue };
                 s.busy.remove(&path);
@@ -249,10 +249,10 @@ fn worker() {
                 if s.era == era {
                     match r {
                         Ok(p) => { s.done.insert(path, (was.unwrap_or_default(), Ok(Arc::new(p)))); }
-                        Err(e) if asked => { s.done.insert(path, (was.unwrap_or_default(), Err(e.message()))); }
+                        Err(Some(t)) => { s.done.insert(path, (was.unwrap_or_default(), Err(t))); }
                         // the user may have come to it meanwhile: then it is taken again without the limits
-                        Err(_) if !current => { s.skipped.insert(path); }
-                        Err(_) => {}
+                        Err(None) if !current => { s.skipped.insert(path); }
+                        Err(None) => {}
                     }
                     evict(s);
                 }
@@ -266,9 +266,11 @@ fn worker() {
 fn small(path: &Path, screen: u32) -> Option<Picture> {
     // half the screen's size is enough for the moment it is seen
     let Some(p) = preview::read(path, (screen / 2).clamp(320, 1600)) else {
-        let (img, full) = decode::quarter(path)?;
+        let (img, full) = decode::quarter(path, (!gpu::ready()).then(|| *EARLY_SIZE.lock().unwrap_or_else(|e| e.into_inner())))?;
         if seen(path) { return None }
         show_early(path, &img, Some(full));
+        // the whole is there long before the graphics card is
+        if (full.0 as u64 * full.1 as u64) < decode::LARGE { return None }
         return Picture::upload(&img, Some(full)).ok();
     };
     // as large as the picture itself (some RAWs have only that one): it is being decoded already

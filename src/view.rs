@@ -7,6 +7,8 @@ pub struct Mat { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub e: f64, pub
 impl Mat {
     pub const fn scale(x: f64, y: f64) -> Mat { Mat { a: x, b: 0.0, c: 0.0, d: y, e: 0.0, f: 0.0 } }
     pub const fn shift(x: f64, y: f64) -> Mat { Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y } }
+    /// To the right, about the corner.
+    pub fn turn(angle: f64) -> Mat { let (s, c) = angle.sin_cos(); Mat { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 } }
     /// First `self`, then `o`.
     pub fn then(self, o: Mat) -> Mat {
         Mat {
@@ -57,12 +59,13 @@ pub fn placed(orientation: u8, turns: u8, flip: bool, w: f64, h: f64) -> (Mat, (
 pub const MOST_ZOOM: f64 = 32.0;
 
 #[derive(Clone, Copy, Default, Debug)]
-pub struct View { pub zoom: Option<f64>, pub off: (f64, f64) } // zoom None = fitted
+pub struct View { pub zoom: Option<f64>, pub off: (f64, f64), /** Fitted also means larger than it is. */ pub fill: bool } // zoom None = fitted
 
 impl View {
+    fn fit(&self, pic: (f64, f64), win: (f64, f64)) -> f64 { if self.fill { (win.0 / pic.0).min(win.1 / pic.1).clamp(1e-6, MOST_ZOOM) } else { fit(pic, win) } }
     /// Scale and top left corner of a `pic` in a client area of `win`.
     pub fn place(&self, pic: (f64, f64), win: (f64, f64)) -> (f64, f64, f64) {
-        let z = self.zoom.unwrap_or_else(|| fit(pic, win));
+        let z = self.zoom.unwrap_or_else(|| self.fit(pic, win));
         let axis = |off: f64, p: f64, w: f64| (w - p * z) / 2.0 + kept(off, p * z, w);
         (z, axis(self.off.0, pic.0, win.0), axis(self.off.1, pic.1, win.1))
     }
@@ -79,9 +82,9 @@ impl View {
     /// One step of the wheel; at the fitted size it is fitted again and follows the window.
     pub fn zoom_by(&mut self, at: (f64, f64), k: f64, pic: (f64, f64), win: (f64, f64)) {
         let (z, ..) = self.place(pic, win);
-        let least = fit(pic, win);
+        let least = self.fit(pic, win);
         let z2 = (z * k).clamp(least.min(z), MOST_ZOOM);
-        if k < 1.0 && z2 <= least { *self = View::default() } else { self.zoom_to(at, z2, pic, win) }
+        if k < 1.0 && z2 <= least { *self = View { fill: self.fill, ..View::default() } } else { self.zoom_to(at, z2, pic, win) }
     }
 
     pub fn pan(&mut self, by: (f64, f64), pic: (f64, f64), win: (f64, f64)) {
@@ -135,6 +138,16 @@ mod tests {
     }
 
     #[test]
+    fn a_video_fills_the_screen() {
+        let mut v = View { fill: true, ..Default::default() };
+        assert_eq!(v.place((1280.0, 720.0), (1920.0, 1080.0)), (1.5, 0.0, 0.0));
+        v.zoom_by((960.0, 540.0), 1.2, (1280.0, 720.0), (1920.0, 1080.0));
+        assert!((v.place((1280.0, 720.0), (1920.0, 1080.0)).0 - 1.8).abs() < 1e-9);
+        v.zoom_by((960.0, 540.0), 0.5, (1280.0, 720.0), (1920.0, 1080.0));
+        assert_eq!((v.zoom, v.place((1280.0, 720.0), (1920.0, 1080.0)).0), (None, 1.5));
+    }
+
+    #[test]
     fn zooming_keeps_the_point_under_the_cursor() {
         let (pic, win, at) = ((4000.0, 3000.0), (1000.0, 800.0), (300.0, 500.0));
         let mut v = View::default();
@@ -153,7 +166,7 @@ mod tests {
     #[test]
     fn small_pictures_are_not_enlarged_and_panning_stops_at_the_edge() {
         assert_eq!(View::default().place((100.0, 50.0), (1000.0, 800.0)), (1.0, 450.0, 375.0));
-        let mut v = View { zoom: Some(1.0), off: (0.0, 0.0) };
+        let mut v = View { zoom: Some(1.0), off: (0.0, 0.0), fill: false };
         v.pan((9999.0, 9999.0), (2000.0, 500.0), (1000.0, 800.0));
         assert_eq!(v.off, (500.0, 0.0));
     }

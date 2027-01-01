@@ -1,9 +1,12 @@
-//! What Windows is told about the program, what the installer (Velopack) asks of it, and updates.
-use crate::{APP_NAME, album, data_dir, net, ui, video, wide};
+//! What Windows is told about the program, whether it is the one that opens pictures, what the installer (Velopack) asks of it, and updates.
+use crate::{APP_NAME, album, data_dir, net, trace, ui, video, wide};
 use std::{path::{Path, PathBuf}, process::Command, sync::Mutex, time::Duration};
 use windows::{
-    Win32::{Foundation::HWND, System::Registry::*, UI::{Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify}, WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId}}},
-    core::PCWSTR,
+    Win32::{
+        Foundation::HWND, System::{Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree}, Registry::*},
+        UI::{Shell::*, WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, SW_SHOWNORMAL}},
+    },
+    core::{PCWSTR, PWSTR, w},
 };
 
 /// Where new versions are, a folder with the files tools/make_installer.sh makes: RUSTVIEW_UPDATES when the program is built. For GitHub
@@ -35,7 +38,15 @@ fn keys() -> [String; 4] {
 }
 const LIST: &str = "Software\\RegisteredApplications";
 
-/// Adds the program to "Open with", and to those that can be chosen in Settings, Default apps. It does not become the default by itself.
+/// Where "Open with rustview" is written for the menu of the right mouse button: one key for each kind of file, and one for folders.
+/// Windows 11 shows it under "Show more options"; what stands above that is only for programs with a signed package.
+fn verbs() -> Vec<String> {
+    let kinds = album::EXTS.iter().chain(video::EXTS).map(|e| format!("SystemFileAssociations\\.{e}"));
+    kinds.chain(["Directory".into()]).map(|k| format!("Software\\Classes\\{k}\\shell\\{APP_NAME}")).collect()
+}
+
+/// Adds the program to "Open with" and to the menu of the right mouse button, and to those that can be chosen in Settings, Default apps.
+/// It does not become the default by itself: Windows lets only the user do that.
 fn register() {
     let Ok(exe) = std::env::current_exe() else { return };
     let set = |key: &str, name: &str, value: &str| unsafe {
@@ -58,15 +69,100 @@ fn register() {
         }
     }
     set(LIST, APP_NAME, &format!("{own}\\Capabilities"));
+    for v in verbs() {
+        // for one file at a time, or ten of them would open ten windows; and never what a double click does
+        for (name, value) in [("", &*format!("Open with {APP_NAME}")), ("Icon", &format!("\"{}\",0", exe.display())), ("MultiSelectModel", "Single"), ("NeverDefault", "")] { set(&v, name, value) }
+        set(&format!("{v}\\command"), "", &command);
+    }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 
 fn unregister() {
     unsafe {
         for k in keys() { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(k).as_ptr())); }
+        for v in verbs() {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(&v).as_ptr()));
+            // the keys above it, as far as nobody else has anything in them
+            let mut at = &*v;
+            while let Some((above, _)) = at.rsplit_once('\\') && above.ends_with("shell") | above.contains("SystemFileAssociations\\.") && empty(above) {
+                let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(wide(above).as_ptr()));
+                at = above;
+            }
+        }
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(wide(LIST).as_ptr()), PCWSTR(wide(APP_NAME).as_ptr()));
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
+}
+
+/// Nothing is in this key, and no value.
+fn empty(key: &str) -> bool {
+    let (mut k, mut keys, mut values) = (HKEY::default(), 1, 1);
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wide(key).as_ptr()), None, KEY_READ, &mut k).is_err() { return false }
+        let r = RegQueryInfoKeyW(k, None, None, None, Some(&mut keys), None, None, Some(&mut values), None, None, None, None);
+        let _ = RegCloseKey(k);
+        r.is_ok() && keys == 0 && values == 0
+    }
+}
+
+/// The program Windows was told about: this one, or another copy of it.
+fn registered() -> Option<PathBuf> {
+    let (key, mut b, mut n) = (wide(format!("{}\\shell\\open\\command", keys()[0])), [0u16; 1024], 2048);
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr().cast()), Some(&mut n)) }.ok().ok()?;
+    let line = String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1)]);
+    Some(line.strip_prefix('"')?.split_once('"')?.0.into())
+}
+
+/// The kinds of files the question is about. The others can be chosen in Settings too.
+pub const KINDS: [&str; 6] = ["jpg", "png", "webp", "heic", "gif", "mp4"];
+
+/// Who opens each of KINDS now. None: this program. An empty name: nobody has been chosen.
+pub fn owners() -> Vec<Option<String>> {
+    let [app, picture, film, _] = keys().map(|k| k.trim_start_matches("Software\\Classes\\").to_lowercase());
+    let all: Option<IApplicationAssociationRegistration> = unsafe { CoCreateInstance(&ApplicationAssociationRegistration, None, CLSCTX_INPROC_SERVER) }.ok();
+    KINDS.iter().map(|k| unsafe {
+        let ext = wide(format!(".{k}"));
+        let Some(Ok(p)) = all.as_ref().map(|a| a.QueryCurrentDefault(PCWSTR(ext.as_ptr()), AT_FILEEXTENSION, AL_EFFECTIVE)) else { return Some(String::new()) };
+        let id = p.to_string().unwrap_or_default().to_lowercase();
+        CoTaskMemFree(Some(p.0.cast()));
+        if [&app, &picture, &film].contains(&&id) { return None }
+        let (mut b, mut n) = ([0u16; 128], 128);
+        let r = AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, PCWSTR(ext.as_ptr()), None, Some(PWSTR(b.as_mut_ptr())), &mut n);
+        Some(if r.is_ok() { String::from_utf16_lossy(&b[..(n as usize).saturating_sub(1)]) } else { String::new() })
+    }).collect()
+}
+
+/// Opens Settings where the user can choose this program for each kind of file. Windows 10 shows the page of all programs.
+pub fn choose_default() {
+    // run from a folder, or the copy that was registered is gone: Settings would not know it
+    if !registered().is_some_and(|p| p.is_file()) { register() }
+    unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide(format!("ms-settings:defaultapps?registeredAppUser={APP_NAME}")).as_ptr()), None, None, SW_SHOWNORMAL) };
+}
+
+/// Asks once whether this should be the program for pictures: at the third start, when it has shown what it can do, and a while after the
+/// picture. Not when it is the default already, and not from a folder nobody has registered.
+pub fn ask_default(hwnd: isize) {
+    if trace::on() { return } // the checks ask for it themselves
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        let Some(file) = data_dir().map(|d| d.join("starts.txt")) else { return };
+        let was = std::fs::read_to_string(&file).unwrap_or_default();
+        let Some(now) = asks(&was) else { return };
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(&file, &now);
+        if now == ASKED && registered().is_some() {
+            crate::decode::com_init();
+            let who = owners();
+            if who[0].is_some() { ui::offer(hwnd, who) }
+        }
+    });
+}
+
+const ASKED: &str = "asked";
+/// What is noted after one more start; None: it was asked before.
+fn asks(was: &str) -> Option<String> {
+    let n = if was.trim() == ASKED { return None } else { was.trim().parse::<u32>().unwrap_or(0) + 1 };
+    Some(if n < 3 { n.to_string() } else { ASKED.into() })
 }
 
 /// The folder of the installer, when the program was installed by it: this exe is in "current" there.
@@ -166,6 +262,22 @@ pub fn finish() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_asks_once_at_the_third_start() {
+        let (mut file, mut said) = (String::new(), Vec::new());
+        for _ in 0..5 { if let Some(f) = asks(&file) { file = f; said.push(file.clone()) } }
+        assert_eq!(said, ["1", "2", ASKED]);
+        assert_eq!(asks("what is this"), Some("1".into()));
+    }
+
+    #[test]
+    fn the_menu_entry_is_for_every_kind_and_for_folders() {
+        let v = verbs();
+        assert_eq!(v.len(), album::EXTS.len() + video::EXTS.len() + 1);
+        assert!(v.iter().all(|k| k.starts_with("Software\\Classes\\") && k.ends_with("\\shell\\rustview")));
+        assert!(v.contains(&"Software\\Classes\\SystemFileAssociations\\.jxl\\shell\\rustview".into()) && v.contains(&"Software\\Classes\\Directory\\shell\\rustview".into()));
+    }
 
     #[test]
     fn the_newest_whole_package_is_taken() {

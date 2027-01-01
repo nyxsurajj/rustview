@@ -1,6 +1,6 @@
 //! Any picture Windows has a codec for, and JPEGs with zune-jpeg, as premultiplied BGRA in stored order (turning is the GPU's work).
 //! The WIC part is derived from WinRust's photoview (MIT OR Apache-2.0).
-use crate::{color, modern, preview};
+use crate::{color, modern, preview, view};
 use std::path::Path;
 use windows::{
     Win32::{Foundation::{E_FAIL, E_OUTOFMEMORY, GENERIC_READ}, Graphics::Imaging::*, System::Com::{StructuredStorage::PROPVARIANT, *}},
@@ -24,15 +24,18 @@ pub fn com_init() {
 }
 
 /// A large JPEG at a quarter of its size, for the moment until the whole is there: the decoder skips most of the work.
-/// Also the whole picture's size.
-pub fn quarter(path: &Path) -> Option<(Img, (u32, u32))> {
+/// Also the whole picture's size. `first`: the space for the very first picture, when nothing is on the screen yet.
+pub fn quarter(path: &Path, first: Option<(u32, u32)>) -> Option<(Img, (u32, u32))> {
     let ext = path.extension()?.to_str()?.to_lowercase();
     if !["jpg", "jpeg", "jpe", "jfif"].contains(&ext.as_str()) { return None }
     let mut head = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, 256 * 1024), &mut head).ok()?;
     let info = preview::jpeg_info(&head);
     let (w, h) = info.size?;
-    if (w as u64 * h as u64) < LARGE || w as u64 * h as u64 > MAX_PIXELS || info.components == 4 { return None }
+    let (n, up) = (w as u64 * h as u64, if info.orientation >= 5 { (h as f64, w as f64) } else { (w as f64, h as f64) });
+    // then ten milliseconds count: from 20 megapixels on it is there sooner than the whole, and is as good where no more of it can be seen
+    let worth = n >= LARGE || first.is_some_and(|a| n >= 20_000_000 && view::fit(up, (a.0 as f64, a.1 as f64)) < 0.28);
+    if !worth || n > MAX_PIXELS || info.components == 4 { return None }
     unsafe {
         let f = factory().ok()?;
         let frame = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?.GetFrame(0).ok()?;
@@ -91,6 +94,36 @@ fn icon_png(b: &[u8]) -> Option<&[u8]> {
         let at = u32_at(e + 12)?;
         b.get(at..at.checked_add(u32_at(e + 8)?)?).filter(|p| p.starts_with(b"\x89PNG"))
     }).max_by_key(|p| p.get(16..20))
+}
+
+/// Why a file cannot be shown, and the codec in the Microsoft Store that would help.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trouble { pub why: String, pub codec: Option<&'static str> }
+
+/// What went wrong, in words that help: of a text that is called a picture Windows says "The component cannot be found".
+pub fn trouble(path: &Path, e: &Error) -> Trouble {
+    let only = |why: &str| Trouble { why: why.into(), codec: None };
+    match std::fs::metadata(path) {
+        Err(m) if m.kind() == std::io::ErrorKind::NotFound => return only("It was moved, renamed or deleted."),
+        Ok(m) if m.len() == 0 => return only("The file is empty."),
+        _ => {}
+    }
+    let code = e.code().0 as u32;
+    let mut b = [0u8; 12];
+    let _ = std::fs::File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut b));
+    // Windows knows nothing that reads this format; or it does, but not the codec inside of it
+    let codec = match code {
+        0xC00D_5212 if &b[4..8] == b"ftyp" => Some("9NMZLZ57R3T7"),
+        0x8898_2F50 if preview::is_raw(path) => Some("9NCTDW2W1BH8"),
+        0x8898_2F50 if &b[4..8] == b"ftyp" => Some("9PMMSR1CGPWG"),
+        0x8898_2F50 if b.starts_with(b"RIFF") && &b[8..] == b"WEBP" => Some("9PG2DK419DRG"),
+        _ => None,
+    };
+    if codec.is_some() { return Trouble { why: "Windows needs one more codec for this format.".into(), codec } }
+    // everything WIC says about the contents of a file
+    if code >> 12 == 0x8_8982 { return only("The file is damaged, or it is not a picture.") }
+    if e.code() == too_big().code() { return only("It is too large.") }
+    only(e.message().trim())
 }
 
 pub fn too_big() -> Error {
@@ -242,6 +275,25 @@ unsafe fn wic(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, most: u64, known:
 mod tests {
     use super::*;
 
+    #[test]
+    fn what_is_wrong_is_said_in_words_that_help() {
+        let d = std::env::temp_dir().join(format!("rustview-trouble-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let none = Error::from_hresult(windows::core::HRESULT(0x8898_2F50_u32 as i32));
+        let of = |name: &str, b: Option<&[u8]>, e: &Error| { let f = d.join(name); if let Some(b) = b { std::fs::write(&f, b).unwrap() } let t = trouble(&f, e); (t.why, t.codec) };
+        assert!(of("gone.jpg", None, &none).0.contains("deleted"));
+        assert_eq!(of("empty.jpg", Some(b""), &none), ("The file is empty.".into(), None));
+        assert!(of("text.png", Some(b"hello, this is a text"), &none).0.contains("not a picture"));
+        assert_eq!(of("a.webp", Some(b"RIFF\x10\0\0\0WEBPVP8 "), &none).1, Some("9PG2DK419DRG"));
+        assert_eq!(of("a.heic", Some(b"\0\0\0\x18ftypheic"), &none).1, Some("9PMMSR1CGPWG"));
+        assert_eq!(of("b.heic", Some(b"\0\0\0\x18ftypheic"), &Error::from_hresult(windows::core::HRESULT(0xC00D_5212_u32 as i32))).1, Some("9NMZLZ57R3T7"));
+        assert_eq!(of("a.cr2", Some(b"II*\0 and so on"), &none).1, Some("9NCTDW2W1BH8"));
+        // damaged, and the codec is there
+        assert_eq!(of("b.webp", Some(b"RIFF\x10\0\0\0WEBPVP8 "), &Error::from_hresult(windows::core::HRESULT(0x8898_2F60_u32 as i32))), ("The file is damaged, or it is not a picture.".into(), None));
+        assert!(of("large.png", Some(b"\x89PNG\r\n\x1a\n and so on"), &too_big()).0.contains("too large"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A BMP of one row: blue-green-red triples.
     fn bmp(px: &[[u8; 3]]) -> Vec<u8> {
         let row = (px.len() * 3).next_multiple_of(4) as u32;
@@ -272,6 +324,6 @@ mod tests {
 
     #[test]
     fn a_quarter_is_only_made_of_large_jpegs() {
-        assert!(quarter(Path::new("Z:\\none.jpg")).is_none() && quarter(Path::new("a.png")).is_none());
+        assert!(quarter(Path::new("Z:\\none.jpg"), None).is_none() && quarter(Path::new("a.png"), Some((800, 600))).is_none());
     }
 }
