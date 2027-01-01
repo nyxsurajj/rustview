@@ -956,7 +956,7 @@ fn act(hwnd: HWND, what: Act) {
         Act::Default => ask_owners(hwnd, true),
         Act::Settings => work(hwnd, setup::choose_default, |_, ()| {}),
         Act::NotNow => change(&|a| a.offer = false),
-        Act::Update => update(hwnd),
+        Act::Update => update(hwnd, true),
         Act::Help => if let Some((_, at)) = APP.with_borrow(|a| a.help.clone()) { unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide(at).as_ptr()), None, None, SW_SHOWNORMAL) }; },
         Act::Edit => {
             if !path.as_ref().is_some_and(|p| tools::editable(p)) { return toast(hwnd, "Animations cannot be edited here") }
@@ -997,13 +997,24 @@ fn act(hwnd: HWND, what: Act) {
     }
 }
 
-/// Looks for a new version because the user wants to know. By itself the program does so after its window was closed.
-fn update(hwnd: HWND) {
+/// Looks for a new version. From any thread; only one that is there is spoken of.
+pub(crate) fn look(hwnd: isize) {
+    let f: Later = Box::new(|hwnd| update(hwnd, false));
+    let ptr = Box::into_raw(Box::new(f));
+    if unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_RUN, WPARAM(0), LPARAM(ptr as isize)) }.is_err() { drop(unsafe { Box::from_raw(ptr) }) }
+}
+
+/// Looks for a new version, fetches it and asks whether to restart. `asked`: the user wants to know, and is told how far it is and what came of it.
+fn update(hwnd: HWND, asked: bool) {
     let h = hwnd.0 as isize;
-    busy(h, "Looking for a new version…".into());
-    work(hwnd, move || setup::look(&move |p| { busy(h, format!("Fetching the new version… {p} %")); true }), move |hwnd, r| {
-        busy(h, String::new());
+    if asked { busy(h, "Looking for a new version…".into()) }
+    work(hwnd, move || setup::look(&move |p| { if asked { busy(h, format!("Fetching the new version… {p} %")) } true }), move |hwnd, r| {
+        if asked { busy(h, String::new()) }
+        // not in the middle of something: then it is put in place when the window is closed
+        let free = APP.with_borrow(|a| a.edit.is_none() && a.question.is_none() && a.list.is_none() && a.renaming.is_none() && a.windowed.is_none() && a.hold.is_none() && a.busy.is_empty());
         match r {
+            Err(_) | Ok(None) if !asked => {}
+            Ok(Some(v)) if !free => toast(hwnd, format!("{APP_NAME} {v} is ready. It is put in place when you close this window")),
             Ok(Some(_)) => ask(hwnd, "The new version is ready", "It is put in place when this window is closed. Shall it be closed now, and opened again with the same picture?", "Restart", "Later", |hwnd| {
                 let p = APP.with_borrow(|a| a.path().cloned());
                 if setup::restart(p.as_deref()) { unsafe { let _ = DestroyWindow(hwnd); } } else { toast(hwnd, "Close the other windows first") }

@@ -17,7 +17,7 @@ def zoom():
     for _ in range(4): wheel(v, *at, 120); time.sleep(.07)
     time.sleep(.9); f = frames(v, n); ok("four notches of the wheel: 1.2 four times", abs(f[-1][1] / f[0][1] - 1.2 ** 4) < .12 and len(f) > 15, f[0][1], f[-1][1], len(f)); ok("it only grows, and evenly", all(b[1] >= a[1] - 1e-5 for a, b in zip(f, f[1:])) and even(f, 1, math.log(1.2 ** 4), True))
     under = [((at[0] - a[2]) / a[1], (at[1] - a[3]) / a[1]) for a in f[3:]]; d = max(max(p[i] for p in under) - min(p[i] for p in under) for i in (0, 1)); ok("what is under the mouse stays there", d * f[-1][1] < 2.5, d * f[-1][1])
-    mid = [b[1] / a[1] - 1 for a, b in zip(f[3:], f[4:]) if b[0] - f[0][0] < 230]; ok("and never stops in between", min(mid) > .25 * max(mid), min(mid), max(mid))
+    mid = [(b[1] / a[1]) ** (1 / b[7]) - 1 for a, b in zip(f[3:], f[4:]) if b[0] - f[0][0] < 230]; ok("and never stops in between", min(mid) > .25 * max(mid), min(mid), max(mid))
     print(f"     at rest {f[-1][0] - f[0][0] - 210:.0f} ms after the last notch, {len(f)} frames, one each {(f[-1][0] - f[0][0]) / (len(f) - 1):.1f} ms, the slowest {max(b[0] - a[0] for a, b in zip(f, f[1:])):.1f} ms, left out {sum(x[7] - 1 for x in f):.0f}")
     # a double click, and another one before it has arrived
     n = len(frames(v)); v.key(0x30, .8); n = len(frames(v)); k = w.k; a = lambda m: v.mouse(m, at[0], at[1], 1, 0); a(0x203); time.sleep(.11); a(0x202); a(0x203); time.sleep(1); f = frames(v, n); top = max(x[1] for x in f); ok("turned round half way", .2 < top < .999 and abs(f[-1][1] - f[0][1]) < .05 and even(f, 1, 2 * math.log(1 / f[-1][1]), True), top, f[0][1], f[-1][1])

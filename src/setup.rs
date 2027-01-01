@@ -3,10 +3,10 @@ use crate::{APP_NAME, album, data_dir, net, trace, ui, video, wide};
 use std::{path::{Path, PathBuf}, process::Command, sync::{OnceLock, atomic::{AtomicBool, Ordering::Relaxed}}, time::Duration};
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND}, System::{Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree}, Registry::*, Threading::CreateMutexW},
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND}, System::{Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree}, Registry::*, Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject}},
         UI::{Shell::*, WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, SW_SHOWNORMAL}},
     },
-    core::{PCWSTR, PWSTR, w},
+    core::{Owned, PCWSTR, PWSTR, w},
 };
 
 /// Where new versions are, a folder with the files tools/make_installer.sh makes: RUSTVIEW_UPDATES when the program is built. For GitHub
@@ -146,14 +146,16 @@ pub fn choose_default() {
 pub fn started(hwnd: isize) {
     std::thread::spawn(move || {
         let Some(data) = data_dir() else { return };
-        std::thread::sleep(Duration::from_millis(1200));
+        std::thread::sleep(Duration::from_millis(800));
         let news = data.join("updated.txt");
         if let Ok(v) = std::fs::read_to_string(&news) {
             let _ = std::fs::remove_file(&news);
             if v == VERSION { ui::say(hwnd, format!("Updated to {APP_NAME} {VERSION}")) }
         }
+        // each time: a few hundred bytes, when the picture is on the screen already
+        if updates() { ui::look(hwnd) }
         if trace::on() { return } // the checks ask for it themselves
-        std::thread::sleep(Duration::from_millis(1800));
+        std::thread::sleep(Duration::from_millis(2200));
         ask_default(hwnd, &data);
     });
 }
@@ -194,17 +196,18 @@ pub fn updates() -> bool {
     *YES.get_or_init(|| UPDATES.is_some() && installed().is_some())
 }
 
-/// It was looked for a new version the last time a day ago.
-fn due(looked: &Path) -> bool { !std::fs::metadata(looked).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t < Duration::from_secs(20 * 3600))) }
+/// It was looked for a new version since this process began.
+static LOOKED: AtomicBool = AtomicBool::new(false);
 
 /// Looks for a new version and fetches it. Some: this one is ready to be put in place. None: there is no newer one.
 pub fn look(said: net::Said) -> std::result::Result<Option<String>, String> {
-    let (Some(from), Some(root), Some(data)) = (UPDATES, installed(), data_dir()) else { return Err("This copy was not installed.".into()) };
-    let looked = data.join("looked.txt");
-    let _ = std::fs::create_dir_all(&data).and_then(|()| std::fs::write(&looked, ""));
+    let (Some(from), Some(root)) = (UPDATES, installed()) else { return Err("This copy was not installed.".into()) };
+    // two windows do not write the same file: the second one waits, and finds it there. The lock goes with its process, however that ends
+    let lock = unsafe { CreateMutexW(None, false, w!("rustview-fetch")) }.map(|h| unsafe { Owned::new(h) }).map_err(|e| e.message())?;
+    unsafe { WaitForSingleObject(*lock, 120_000) };
     let r = newer(from, &root.join("packages"), said);
-    // without a network it is tried again the next time, and not in a day
-    if r.is_err() { let _ = std::fs::remove_file(&looked); }
+    let _ = unsafe { ReleaseMutex(*lock) };
+    if r.is_ok() { LOOKED.store(true, Relaxed) }
     r
 }
 
@@ -270,11 +273,11 @@ fn field(o: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The window was closed. New versions come by themselves, and now nobody waits for it: once a day a process without a window looks for one and puts
-/// it in place. So it does not matter how short the window was open.
+/// The window was closed. A new version that was fetched is put in place now, by a process without a window. When the window was closed before it had
+/// looked for one, or while it was fetched, that process does this too.
 pub fn finish() {
-    let (true, Some(root), Some(data)) = (updates() && !RESTARTS.load(Relaxed), installed(), data_dir()) else { return };
-    if waiting(&root.join("packages"), VERSION).is_none() && !due(&data.join("looked.txt")) && !trace::on() { return }
+    let (true, Some(root)) = (updates() && !RESTARTS.load(Relaxed), installed()) else { return };
+    if waiting(&root.join("packages"), VERSION).is_none() && LOOKED.load(Relaxed) { return }
     let Ok(exe) = std::env::current_exe() else { return };
     // from a folder of its own: the one with the pictures could not be renamed meanwhile
     let _ = Command::new(exe).arg("--update").current_dir(root).spawn();
@@ -359,16 +362,6 @@ mod tests {
         assert_eq!(waiting(&d, "0.2.0"), None, "its own, older, unfinished and strange ones");
         for f in ["rustview-app-0.2.9-full.nupkg", "rustview-app-0.2.10-full.nupkg"] { std::fs::write(d.join(f), "").unwrap() }
         assert_eq!(name(waiting(&d, "0.2.0")), Some("rustview-app-0.2.10-full.nupkg".into()));
-        // just looked, never looked, and a clock that was put back
-        let l = d.join("looked.txt");
-        assert!(due(&l));
-        std::fs::write(&l, "").unwrap();
-        assert!(!due(&l));
-        let set = |t| std::fs::File::options().write(true).open(&l).unwrap().set_modified(t).unwrap();
-        set(std::time::SystemTime::now() - Duration::from_secs(21 * 3600));
-        assert!(due(&l));
-        set(std::time::SystemTime::now() + Duration::from_secs(3600));
-        assert!(due(&l));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

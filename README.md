@@ -4,7 +4,7 @@ A fast viewer for pictures and videos, for Windows 10 and 11. Written in Rust, w
 
 ![A photo of a boat in rustview, with the folder's pictures as a strip of film below](docs/viewer.jpg)
 
-**[Download](https://github.com/nyxsurajj/rustview/releases/latest)**: `rustview-app-win-Setup.exe` installs it for you alone, without an administrator. The portable .zip needs no installing. Both keep themselves up to date: once a day, after you have closed the window, a new version is fetched and put in place. *⋯*, *Check for updates* does it now.
+**[Download](https://github.com/nyxsurajj/rustview/releases/latest)**: `rustview-app-win-Setup.exe` installs it for you alone, without an administrator. The portable .zip needs no installing. Both keep themselves up to date: each time the program is opened it looks for a new version, fetches it and offers to restart; otherwise it is put in place after you have closed the window. *⋯*, *Check for updates* looks again.
 The installer is not signed yet, so Windows warns about it: *More info*, *Run anyway*.
 
 - **Only the photo.** It has the whole window. Move the mouse and the controls come, leave it alone and they go again. *⋯*, *Keep controls visible* makes them stay.
@@ -57,7 +57,7 @@ Windows 11 or 10, 64 bit. So far it was only tried on Windows 11.
 JPEG, PNG, AVIF, JPEG XL, GIF, BMP, TIFF, ICO, JPEG XR and DDS work on every Windows. WebP, HEIC, AVIF made of tiles and undeveloped RAW need the codec from the Microsoft Store (the program says so and leads there); RAW files with an embedded full-size JPEG need none.
 Videos are played by Windows itself, on the graphics card: what it has no codec for (some HEVC and AV1) needs one from the Store.
 Colour profiles in files are converted to sRGB; the profile of the monitor is not used.
-The model that removes backgrounds (170 MB) is fetched once, after asking. Apart from that and looking for a new version once a day, the program does not use the network.
+The model that removes backgrounds (170 MB) is fetched once, after asking. Apart from that and looking for a new version when it is opened, the program does not use the network.
 Not there yet: SVG, PSD.
 
 ## Building
