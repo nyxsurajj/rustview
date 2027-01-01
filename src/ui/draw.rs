@@ -166,17 +166,18 @@ fn word(p: &Painter, a: &App, id: Id, r: R, label: &str, key: &str, main: bool, 
 pub(super) fn way(id: Id, r: R, s: f64) -> R { if id == Id::Volume { R::new(r.x + 2.0 * s, r.y, r.w - 12.0 * s, r.h) } else { r } }
 
 fn slider(p: &Painter, a: &App, id: Id, r: R, from: f64, at: f64, s: f64) {
-    let (r, hot) = (way(id, r, s), a.hot(id).max(a.down(id)));
+    let can = id != Id::Volume || !a.silent();
+    let (r, hot) = (way(id, r, s), if can { a.hot(id).max(a.down(id)) } else { 0.0 });
     let (y, x) = ((r.y + r.h / 2.0).round(), |t: f64| r.x + 8.0 * s + t * (r.w - 16.0 * s));
     let small = id == Id::Volume;
     let line = |from: f64, to: f64, c| p.fill(R::new(from, y - 2.0 * s, to - from, 4.0 * s), 2.0 * s, c);
     line(r.x, r.x + r.w, REST);
     let end = |t: f64| if t <= 0.0 { r.x } else if t >= 1.0 { r.x + r.w } else { x(t) };
-    if from != at { line(end(from.min(at)), end(from.max(at)), ACCENT) }
+    if from != at && can { line(end(from.min(at)), end(from.max(at)), ACCENT) }
     let d = (if small { 6.0 } else { 8.0 } + hot) * s;
     let dot = |d: f64, c| p.fill(R::new(x(at) - d, y - d, 2.0 * d, 2.0 * d), d, c);
     dot(d + 4.0 * s, SHEET);
-    dot(d, INK);
+    dot(d, if can { INK } else { OFF });
     if a.focus == Some(id) { let d = d + 4.0 * s; p.frame(R::new(x(at) - d, y - d, 2.0 * d, 2.0 * d), d, 2.0 * s, ACCENT) }
 }
 
@@ -228,7 +229,7 @@ fn dock(p: &Painter, a: &App, b: &Input) {
             (None, _) => pushed(p, a, i.id, i.r, BUTTON, QUIET, s, || p.text(i.label, i.r, TEXT * s, Align::Centre, INK)),
             (Some(c), _) => icon(p, a, i, match what {
                 Act::Play => a.video.as_ref().map_or(bars::PLAY, |v| if v.ended() { bars::REPLAY } else if v.paused() { bars::PLAY } else { bars::PAUSE }),
-                Act::Mute if a.muted || a.volume == 0.0 => bars::SILENT,
+                Act::Mute if a.muted || a.volume == 0.0 || a.silent() => bars::SILENT,
                 _ => c,
             }, on, s),
         }
@@ -396,6 +397,7 @@ fn message(p: &Painter, a: &App, b: &Input, chrome: f64, far: f64) {
 
 /// What something is called, and the key that does the same.
 pub(super) fn named(a: &App, id: Id) -> Option<(&'static str, &'static str)> {
+    if id == Id::Do(Act::Mute) && a.silent() { return Some((super::NO_SOUND, "")) }
     let i = a.bars().items().into_iter().find(|i| i.id == id).map(|i| (i.tip, i.key));
     i.or(match id { Id::Do(Act::Rename) => Some(("Rename", "F2")), Id::Hide => Some(("Close", "I")), Id::Way => Some(("Show in Explorer", "")), _ => None }).filter(|i| !i.0.is_empty())
 }

@@ -34,11 +34,28 @@ r=subprocess.run([setup,"--silent","--installto",root],timeout=60); ok("installs
 ok("is version 0.1.0",version()=="0.1.0",version()); ok("Open with points to it",wait(lambda: (reg(app) or "").startswith(f'"{exe}"')),reg(app)); ok("can be made the default",reg("Software\\RegisteredApplications","rustview")=="Software\\rustview\\Capabilities" and reg("Software\\rustview\\Capabilities\\FileAssociations",".jxl")=="rustview.picture")
 ok("is on the right button of pictures, videos and folders",wait(entries,8) and explorer()==2,explorer())
 menu=os.path.join(os.environ["APPDATA"],r"Microsoft\Windows\Start Menu\Programs"); ok("is in the start menu",any("rustview" in f.lower() for f in os.listdir(menu)),[f for f in os.listdir(menu) if "rust" in f.lower()])
-sys.argv=["x",exe,"."]; from drive import V
-v=V(pic); ok("opens a picture","4000" in v.title(),v.title()); ok("fetches the new version",wait(lambda: any(f.endswith("0.1.1-full.nupkg") for f in os.listdir(root+"\\packages"))),seen,os.listdir(root+"\\packages")); time.sleep(.6);
-v.close(); ok("0.1.1 is there after closing",wait(lambda: os.path.exists(exe) and version()=="0.1.1",30),version()); time.sleep(1.5)
+sys.argv=["x",exe,os.path.dirname(rel)+"\\shots"]; kept=(root,REAL); from drive import *; root,REAL=kept  # it has names of its own
+def says(v): return [l.split(" says ",1)[1].strip() for l in open(v.trace,encoding="utf8") if " says " in l]
+def others(mine):
+    """Windows of the program that this script did not open: the one that comes after a restart."""
+    found=[]
+    @ctypes.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
+    def cb(h,_):
+        p=W.DWORD(); u.GetWindowThreadProcessId(h,ctypes.byref(p)); c=ctypes.create_unicode_buffer(60); u.GetClassNameW(h,c,60); t=ctypes.create_unicode_buffer(200); u.GetWindowTextW(h,t,200)
+        if c.value=="rustview" and p.value not in mine and u.IsWindowVisible(h): found.append((h,t.value))
+        return True
+    u.EnumWindows(cb,0); return found
+def updates(v):
+    """The last entry of the list with the three dots."""
+    w=Where(v); v.move(300,300,.3); x,y=w["more"]; v.click(x,y); v.shot("u-list"); v.click(x,y-44*w.k,.3)
+# by itself: the window was only open for a moment
+v=V(pic,.3); ok("opens a picture","4000" in v.title(),v.title()); v.close(); ok("0.1.1 is there a while after it was closed, however short it was open",wait(lambda: os.path.exists(exe) and version()=="0.1.1",40),version(),seen); time.sleep(1.5)
 ok("the package of the old one is gone",[f for f in os.listdir(root+"\\packages") if f.endswith(".nupkg")]==["rustview-app-0.1.1-full.nupkg"],os.listdir(root+"\\packages"))
-v=V(pic); ok("and opens the picture","4000" in v.title(),v.title()); time.sleep(1); v.close(); ok("Open with still points to it",(reg(app) or "").startswith(f'"{exe}"') and entries(),reg(app)); time.sleep(1)
+v=V(pic,2.2); ok("it says so, once",says(v)==["Updated to rustview 0.1.1"],says(v)); v.shot("u-updated"); ok("and opens the picture","4000" in v.title(),v.title()); updates(v); ok("asked for, there is nothing newer",wait(lambda: "rustview 0.1.1 is the newest version" in says(v),8),says(v)); v.close(); time.sleep(2.5); ok("Open with still points to it",(reg(app) or "").startswith(f'"{exe}"') and entries(),reg(app))
+v=V(pic,2.2); ok("not a second time",says(v)==[],says(v)); v.close(); time.sleep(2.5)
+# asked for: from the first version again, with a restart
+r=subprocess.run([setup,"--silent","--installto",root],timeout=60); ok("the first version again",wait(lambda: version()=="0.1.0"),version()); [os.remove(root+"\\packages\\"+f) for f in os.listdir(root+"\\packages") if "0.1.1" in f]
+v=V(pic,1.0); updates(v); ok("it asks whether to restart",wait(lambda: sum(v.grab().getpixel((5,400)))<40,20)); v.shot("u-ask"); n=len(seen); v.key(0x0D,.2); ok("the window closes",v.p.wait(10)==0); ok("and comes back with the same picture",wait(lambda: any("12mp.jpg" in t for _,t in others(())),30),others(())); ok("as 0.1.1",version()=="0.1.1",version()); [u.PostMessageW(h,0x10,0,0) for h,_ in others(())]; ok("and closes again",wait(lambda: not others(()),8)); time.sleep(3)
 r=subprocess.run([root+"\\Update.exe","--silent","uninstall"],timeout=60); ok("uninstalls",r.returncode==0 and wait(lambda: not os.path.exists(exe)),r.returncode)
 ok("nothing is left in the registry",wait(lambda: reg(app) is None and reg("Software\\RegisteredApplications","rustview") is None and reg("Software\\rustview\\Capabilities","ApplicationName") is None)); ok("nor of its entries",not there(folder) and all(not there(verb(k)) and there(above(k))==before[k] for k in KINDS),[k for k in KINDS if there(above(k))])
 ok("nor in the start menu",not any("rustview" in f.lower() for f in os.listdir(menu))); time.sleep(3); print("left in its folder:",os.listdir(root) if os.path.exists(root) else "nothing"); ok("nor are its settings, and those of the user are as they were",not os.path.exists(os.path.join(os.environ["LOCALAPPDATA"],"rustview")) and os.path.isdir(REAL+"\\rustview")==HAD)

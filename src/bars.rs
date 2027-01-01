@@ -5,8 +5,8 @@
 pub enum Act {
     Close, Next, Prev, First, Last, Delete, Copy, CopyPath, Reveal, Background, ActualSize, Fit, Right, Left, Closer, Farther, FullScreen, Slides,
     Edit, Print, Share, Info, Text, Strip, More, OpenWith, ZoomMenu, Open, Rename, Pin, CutOut, Larger(u8),
-    // whether this is the program for pictures
-    Default, Settings, NotNow,
+    // whether this is the program for pictures; and a new version of it
+    Default, Settings, NotNow, Update,
     // what is missing for this file
     Help,
     // the window
@@ -233,10 +233,10 @@ pub const PHOTO: [Entry; 17] = [
     Some(('\u{e4a6}', "Delete", "Del", Does::Do(Act::Delete))),
 ];
 /// The list of the three dots. What a narrow dock has no room for is in the other one.
-pub const MORE: [Entry; 11] = [
+pub const MORE: [Entry; 12] = [
     Some(('\u{e256}', "Open…", "Ctrl+O", Does::Do(Act::Open))), Some(('\u{e3dc}', "Print…", "Ctrl+P", Does::Do(Act::Print))), Some(('\u{e6ee}', "Find text in the photo", "T", Does::Do(Act::Text))), Some(('\u{e25a}', "Show in Explorer", "", Does::Do(Act::Reveal))), None,
     Some(('\u{e792}', "Film strip", "F", Does::Do(Act::Strip))), Some(('\u{ed32}', "Slide show", "F5", Does::Do(Act::Slides))), Some(('\u{e3e2}', "Keep controls visible", "", Does::Do(Act::Pin))), None,
-    Some(('\u{e5da}', "Open with", "", Does::Sub(Kind::With))), Some(('\u{e46a}', "Make default…", "", Does::Do(Act::Default))),
+    Some(('\u{e5da}', "Open with", "", Does::Sub(Kind::With))), Some(('\u{e46a}', "Make default…", "", Does::Do(Act::Default))), Some(('\u{e094}', "Check for updates", env!("CARGO_PKG_VERSION"), Does::Do(Act::Update))),
 ];
 pub const SET_AS: [Entry; 2] = [Some((NO, "Background", "", Does::Do(Act::Background))), Some((NO, "Lock screen", "", Does::Do(Act::SetLock)))];
 pub const LARGER: [Entry; 2] = [Some((NO, "Twice as large", "", Does::Do(Act::Larger(2)))), Some((NO, "Four times as large", "", Does::Do(Act::Larger(4))))];

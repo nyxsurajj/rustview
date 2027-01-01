@@ -4,7 +4,7 @@ A fast viewer for pictures and videos, for Windows 10 and 11. Written in Rust, w
 
 ![A photo of a boat in rustview, with the folder's pictures as a strip of film below](docs/viewer.jpg)
 
-**[Download](https://github.com/nyxsurajj/rustview/releases/latest)**: `rustview-app-win-Setup.exe` installs it for you alone, without an administrator, and keeps it up to date. The portable .zip needs no installing.
+**[Download](https://github.com/nyxsurajj/rustview/releases/latest)**: `rustview-app-win-Setup.exe` installs it for you alone, without an administrator. The portable .zip needs no installing. Both keep themselves up to date: once a day, after you have closed the window, a new version is fetched and put in place. *⋯*, *Check for updates* does it now.
 The installer is not signed yet, so Windows warns about it: *More info*, *Run anyway*.
 
 - **Only the photo.** It has the whole window. Move the mouse and the controls come, leave it alone and they go again. *⋯*, *Keep controls visible* makes them stay.
@@ -67,7 +67,7 @@ NASM has to be in the path (`winget install NASM.NASM`): the AVIF decoder is par
     cargo build --release                 (--profile quick builds faster)
     rustview.exe --register               adds it to "Open with" and to Explorer's right click for this user, --unregister removes it
 
-`bash tools/make_installer.sh` makes the installer and a portable .zip in `dist/`. With the address of this repository's releases, `https://github.com/nyxsurajj/rustview/releases/latest/download`, the program also updates itself: all files of `dist/` belong into the release then. What it fetches is checked against the published hash, and put in place when the window is closed. Without an address nothing is ever looked for.
+`bash tools/make_installer.sh` makes the installer and a portable .zip in `dist/`. With the address of this repository's releases, `https://github.com/nyxsurajj/rustview/releases/latest/download`, the program also updates itself: all files of `dist/` belong into the release then. What it fetches is checked against the published hash, and put in place after the window was closed. Without an address nothing is ever looked for.
 
 ## Checks
 
@@ -75,7 +75,7 @@ NASM has to be in the path (`winget install NASM.NASM`): the AVIF decoder is par
     target/release/examples/fuzz.exe 40 <scratch folder> <pictures...>     damaged files must not end the program
     python tools/make_images.py bench-images
     bash tools/bench.sh 5 <other viewer.exe> bench-images/12mp/12mp.jpg
-    cd tools && python check_bars.py ../target/release/rustview.exe <folder for screenshots>     likewise check_menu.py, check_window.py, check_motion.py
+    cd tools && python check_bars.py ../target/release/rustview.exe <folder for screenshots>     likewise check_menu.py, check_window.py, check_motion.py, check_sound.py
     bash tools/make_videos.sh <folder> && cd tools && python check_video.py ../target/release/rustview.exe <folder for screenshots> <folder>
     cd tools && python check_ai.py ../target/release/rustview.exe <folder for screenshots> <photo>
     cd tools && python check.py ../target/release/rustview.exe <folder for screenshots>

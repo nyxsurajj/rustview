@@ -1,9 +1,9 @@
 //! What Windows is told about the program, whether it is the one that opens pictures, what the installer (Velopack) asks of it, and updates.
 use crate::{APP_NAME, album, data_dir, net, trace, ui, video, wide};
-use std::{path::{Path, PathBuf}, process::Command, sync::Mutex, time::Duration};
+use std::{path::{Path, PathBuf}, process::Command, sync::{OnceLock, atomic::{AtomicBool, Ordering::Relaxed}}, time::Duration};
 use windows::{
     Win32::{
-        Foundation::HWND, System::{Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree}, Registry::*},
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND}, System::{Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree}, Registry::*, Threading::CreateMutexW},
         UI::{Shell::*, WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, SW_SHOWNORMAL}},
     },
     core::{PCWSTR, PWSTR, w},
@@ -19,8 +19,11 @@ pub fn asked(arg: Option<&str>) -> bool {
         Some("--register" | "--veloapp-install") => register(),
         Some("--veloapp-updated") => {
             register();
-            if let Some(root) = installed() { tidy(&root.join("packages"), env!("CARGO_PKG_VERSION")) }
+            if let Some(root) = installed() { tidy(&root.join("packages"), VERSION) }
+            // said at the next start
+            if let Some(d) = data_dir() { let _ = std::fs::create_dir_all(&d).and_then(|()| std::fs::write(d.join("updated.txt"), VERSION)); }
         }
+        Some("--update") => update(),
         Some("--unregister") => unregister(),
         Some("--veloapp-obsolete") => {}
         Some("--veloapp-uninstall") => {
@@ -139,23 +142,33 @@ pub fn choose_default() {
     unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide(format!("ms-settings:defaultapps?registeredAppUser={APP_NAME}")).as_ptr()), None, None, SW_SHOWNORMAL) };
 }
 
-/// Asks once whether this should be the program for pictures: at the third start, when it has shown what it can do, and a while after the
-/// picture. Not when it is the default already, and not from a folder nobody has registered.
-pub fn ask_default(hwnd: isize) {
-    if trace::on() { return } // the checks ask for it themselves
+/// What is to be said once, a while after the start, when the picture has long been there.
+pub fn started(hwnd: isize) {
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(3));
-        let Some(file) = data_dir().map(|d| d.join("starts.txt")) else { return };
-        let was = std::fs::read_to_string(&file).unwrap_or_default();
-        let Some(now) = asks(&was) else { return };
-        let _ = file.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(&file, &now);
-        if now == ASKED && registered().is_some() {
-            crate::decode::com_init();
-            let who = owners();
-            if who[0].is_some() { ui::offer(hwnd, who) }
+        let Some(data) = data_dir() else { return };
+        std::thread::sleep(Duration::from_millis(1200));
+        let news = data.join("updated.txt");
+        if let Ok(v) = std::fs::read_to_string(&news) {
+            let _ = std::fs::remove_file(&news);
+            if v == VERSION { ui::say(hwnd, format!("Updated to {APP_NAME} {VERSION}")) }
         }
+        if trace::on() { return } // the checks ask for it themselves
+        std::thread::sleep(Duration::from_millis(1800));
+        ask_default(hwnd, &data);
     });
+}
+
+/// Asks once whether this should be the program for pictures: at the third start, when it has shown what it can do. Not when it is the default
+/// already, and not from a folder nobody has registered.
+fn ask_default(hwnd: isize, data: &Path) {
+    let file = data.join("starts.txt");
+    let Some(now) = asks(&std::fs::read_to_string(&file).unwrap_or_default()) else { return };
+    let _ = std::fs::create_dir_all(data).and_then(|()| std::fs::write(&file, &now));
+    if now == ASKED && registered().is_some() {
+        crate::decode::com_init();
+        let who = owners();
+        if who[0].is_some() { ui::offer(hwnd, who) }
+    }
 }
 
 const ASKED: &str = "asked";
@@ -171,33 +184,44 @@ fn installed() -> Option<PathBuf> {
     root.join("Update.exe").is_file().then_some(root)
 }
 
-/// The new version that is ready to be put in place of this one.
-static READY: Mutex<Option<PathBuf>> = Mutex::new(None);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// How the files of the versions are called, with the version behind it: --packId in tools/make_installer.sh.
+const PACKAGE: &str = "rustview-app-";
 
-/// Once a day, when the window has been open for a while.
-pub fn look_for_updates(hwnd: isize) {
-    let (Some(from), Some(root), Some(data)) = (UPDATES, installed(), data_dir()) else { return };
-    std::thread::spawn(move || {
-        let soon = std::env::var_os("RUSTVIEW_TRACE").is_some(); // the checks do not wait
-        if !soon { std::thread::sleep(Duration::from_secs(20)) }
-        let last = data.join("looked.txt");
-        if !soon && std::fs::metadata(&last).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t < Duration::from_secs(20 * 3600))) { return }
-        let _ = std::fs::create_dir_all(&data).and_then(|()| std::fs::write(&last, ""));
-        // without a word when it does not work: there is another day
-        if let Some((version, package)) = newer(from, &root) {
-            *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(package);
-            ui::say(hwnd, format!("{APP_NAME} {version} is ready. It is put in place when you close this window."));
-        }
-    });
+/// This copy can be replaced by a new version, and knows where one would be. Not so when it was only built for trying things out.
+pub fn updates() -> bool {
+    static YES: OnceLock<bool> = OnceLock::new();
+    *YES.get_or_init(|| UPDATES.is_some() && installed().is_some())
 }
 
-fn newer(from: &str, root: &Path) -> Option<(String, PathBuf)> {
+/// It was looked for a new version the last time a day ago.
+fn due(looked: &Path) -> bool { !std::fs::metadata(looked).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t < Duration::from_secs(20 * 3600))) }
+
+/// Looks for a new version and fetches it. Some: this one is ready to be put in place. None: there is no newer one.
+pub fn look(said: net::Said) -> std::result::Result<Option<String>, String> {
+    let (Some(from), Some(root), Some(data)) = (UPDATES, installed(), data_dir()) else { return Err("This copy was not installed.".into()) };
+    let looked = data.join("looked.txt");
+    let _ = std::fs::create_dir_all(&data).and_then(|()| std::fs::write(&looked, ""));
+    let r = newer(from, &root.join("packages"), said);
+    // without a network it is tried again the next time, and not in a day
+    if r.is_err() { let _ = std::fs::remove_file(&looked); }
+    r
+}
+
+fn newer(from: &str, packages: &Path, said: net::Said) -> std::result::Result<Option<String>, String> {
     let mut list = Vec::new();
-    net::fetch(&format!("{from}/releases.win.json"), &mut list, 1 << 20, &|_| true).ok()?;
-    let best = newest(&String::from_utf8_lossy(&list), env!("CARGO_PKG_VERSION"))?;
-    let to = root.join("packages").join(&best.file);
-    if !to.is_file() { net::fetch_file(&format!("{from}/{}", best.file), &to, best.size, &best.sha256, &|_| true).ok()? }
-    Some((best.version, to))
+    net::fetch(&format!("{from}/releases.win.json"), &mut list, 1 << 20, &|_| true)?;
+    let Some(best) = newest(&String::from_utf8_lossy(&list), VERSION) else { return Ok(None) };
+    let to = packages.join(&best.file);
+    if !to.is_file() { net::fetch_file(&format!("{from}/{}", best.file), &to, best.size, &best.sha256, said)? }
+    Ok(Some(best.version))
+}
+
+/// The newest version that was fetched and is not in place yet.
+fn waiting(packages: &Path, mine: &str) -> Option<PathBuf> {
+    let all = std::fs::read_dir(packages).ok()?.flatten().map(|e| e.path());
+    let newer = all.filter_map(|p| { let n = number(p.file_name()?.to_str()?.strip_prefix(PACKAGE)?.strip_suffix("-full.nupkg")?)?; (n > number(mine)?).then_some((n, p)) });
+    newer.max().map(|n| n.1)
 }
 
 /// Removes the packages of other versions, which the installer leaves behind. Only when the one of this version is there.
@@ -211,9 +235,10 @@ fn tidy(packages: &Path, mine: &str) {
 #[derive(Debug, PartialEq)]
 struct Release { version: String, file: String, sha256: String, size: u64 }
 
+fn number(version: &str) -> Option<[u32; 3]> { let mut p = version.split('.').map(|n| n.parse().ok()); Some([p.next()??, p.next()??, p.next()??]) }
+
 /// The newest whole package in a list of Velopack, if it is newer than `mine`.
 fn newest(list: &str, mine: &str) -> Option<Release> {
-    let number = |v: &str| -> Option<[u32; 3]> { let mut p = v.split('.').map(|n| n.parse().ok()); Some([p.next()??, p.next()??, p.next()??]) };
     let mut best: Option<Release> = None;
     for o in objects(list) {
         let r = (|| Some(Release { version: field(o, "Version")?, file: field(o, "FileName")?, sha256: field(o, "SHA256")?, size: field(o, "Size")?.parse().ok()? }))();
@@ -245,18 +270,63 @@ fn field(o: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The window was closed: a new version takes the place of this one, unless another window is still open.
+/// The window was closed. New versions come by themselves, and now nobody waits for it: once a day a process without a window looks for one and puts
+/// it in place. So it does not matter how short the window was open.
 pub fn finish() {
-    let Some(package) = READY.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    let Some(root) = installed() else { return };
+    let (true, Some(root), Some(data)) = (updates() && !RESTARTS.load(Relaxed), installed(), data_dir()) else { return };
+    if waiting(&root.join("packages"), VERSION).is_none() && !due(&data.join("looked.txt")) && !trace::on() { return }
+    let Ok(exe) = std::env::current_exe() else { return };
+    // from a folder of its own: the one with the pictures could not be renamed meanwhile
+    let _ = Command::new(exe).arg("--update").current_dir(root).spawn();
+}
+
+/// That process.
+fn update() {
+    let (true, Some(root)) = (updates(), installed()) else { return };
+    // one of them is enough
+    let Ok(_one) = (unsafe { CreateMutexW(None, false, w!("rustview-update")) }) else { return };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return }
+    let packages = root.join("packages");
+    if waiting(&packages, VERSION).is_none() && !matches!(look(&|_| true), Ok(Some(_))) { return }
+    // who looks at one picture after the other opens the next one soon: it must not meet a program that is just being replaced
+    for _ in 0..if trace::on() { 1 } else { 10 } {
+        if open() { return }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if open() { return }
+    if let Some(p) = waiting(&packages, VERSION) { put(&root, &p, None) }
+}
+
+/// Another window of this program is open. When that one is closed it is its turn.
+fn open() -> bool {
     let (class, mut at) = (wide(APP_NAME), HWND::default());
     while let Ok(h) = unsafe { FindWindowExW(None, Some(at), PCWSTR(class.as_ptr()), None) } {
         let mut p = 0;
         unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
-        if p != std::process::id() { return }
+        if p != std::process::id() { return true }
         at = h;
     }
-    let _ = Command::new(root.join("Update.exe")).args(["--silent", "apply", "--norestart", "--waitPid", &std::process::id().to_string(), "--package"]).arg(package).spawn();
+    false
+}
+
+/// The new version takes the place of this one as soon as this process has ended. `again`: then it is started, with this picture.
+fn put(root: &Path, package: &Path, again: Option<Option<&Path>>) {
+    let mut c = Command::new(root.join("Update.exe"));
+    c.current_dir(root).args(["--silent", "apply", "--waitPid", &std::process::id().to_string(), "--package"]).arg(package);
+    match again { None => { c.arg("--norestart"); } Some(None) => {} Some(Some(p)) => { c.arg("--").arg(p); } }
+    let _ = c.spawn();
+}
+
+/// It is being replaced already: nobody else has to do it.
+static RESTARTS: AtomicBool = AtomicBool::new(false);
+
+/// Now, because the user said so: the window has to close. False: another one is open, and the new version waits for that.
+pub fn restart(picture: Option<&Path>) -> bool {
+    let Some((root, p)) = installed().and_then(|r| { let p = waiting(&r.join("packages"), VERSION)?; Some((r, p)) }) else { return false };
+    if open() { return false }
+    RESTARTS.store(true, Relaxed);
+    put(&root, &p, Some(picture));
+    true
 }
 
 #[cfg(test)]
@@ -277,6 +347,29 @@ mod tests {
         assert_eq!(v.len(), album::EXTS.len() + video::EXTS.len() + 1);
         assert!(v.iter().all(|k| k.starts_with("Software\\Classes\\") && k.ends_with("\\shell\\rustview")));
         assert!(v.contains(&"Software\\Classes\\SystemFileAssociations\\.jxl\\shell\\rustview".into()) && v.contains(&"Software\\Classes\\Directory\\shell\\rustview".into()));
+    }
+
+    #[test]
+    fn what_was_fetched_waits_for_its_turn() {
+        let d = std::env::temp_dir().join(format!("rustview-waiting-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let name = |p: Option<PathBuf>| p.map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+        assert_eq!((waiting(&d, "0.2.0"), waiting(&d.join("none"), "0.2.0")), (None, None));
+        for f in ["rustview-app-0.2.0-full.nupkg", "rustview-app-0.1.9-full.nupkg", "rustview-app-0.9.0-full.part", "other-0.9.0-full.nupkg", "rustview-app-x-full.nupkg"] { std::fs::write(d.join(f), "").unwrap() }
+        assert_eq!(waiting(&d, "0.2.0"), None, "its own, older, unfinished and strange ones");
+        for f in ["rustview-app-0.2.9-full.nupkg", "rustview-app-0.2.10-full.nupkg"] { std::fs::write(d.join(f), "").unwrap() }
+        assert_eq!(name(waiting(&d, "0.2.0")), Some("rustview-app-0.2.10-full.nupkg".into()));
+        // just looked, never looked, and a clock that was put back
+        let l = d.join("looked.txt");
+        assert!(due(&l));
+        std::fs::write(&l, "").unwrap();
+        assert!(!due(&l));
+        let set = |t| std::fs::File::options().write(true).open(&l).unwrap().set_modified(t).unwrap();
+        set(std::time::SystemTime::now() - Duration::from_secs(21 * 3600));
+        assert!(due(&l));
+        set(std::time::SystemTime::now() + Duration::from_secs(3600));
+        assert!(due(&l));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

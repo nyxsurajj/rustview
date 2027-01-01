@@ -1,6 +1,6 @@
 [package]
 name = "rustview"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "A fast, native image viewer for Windows"
 publish = false
@@ -31,6 +31,10 @@ windows = { version = "0.62", features = [
 ] }
 moxcms = "0.9.3"
 zune-png = "0.5"
+
+# examples/listen.rs hears what the program gives to the loudspeakers
+[dev-dependencies]
+windows = { version = "0.62", features = ["Win32_Media_Audio"] }
 
 [profile.release]
 opt-level = 3

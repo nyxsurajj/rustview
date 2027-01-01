@@ -1,7 +1,7 @@
 //! Videos, played by Windows' own media engine: it decodes on the graphics card, keeps sound and picture together and gives each frame
 //! as a texture, which is drawn like any other picture.
-use crate::{gpu::{self, Picture}, trace, wide};
-use std::{path::Path, sync::{Arc, Once}, time::{Duration, Instant}};
+use crate::{decode, gpu::{self, Picture}, trace, wide};
+use std::{path::Path, sync::{Arc, Once, mpsc::{self, Receiver, Sender}}, thread::JoinHandle, time::{Duration, Instant}};
 use windows::{
     Win32::{
         Foundation::*,
@@ -39,6 +39,8 @@ pub struct Player {
     frame: Option<(ID3D11Texture2D, Arc<Picture>)>,
     /// A frame is looked for until then also while the video stands still: after a jump it comes a moment later.
     until: Option<Instant>,
+    orders: Option<Sender<Order>>,
+    obeys: Option<JoinHandle<()>>,
 }
 // SAFETY: the objects of Media Foundation may be used from any thread.
 unsafe impl Send for Player {}
@@ -65,7 +67,10 @@ impl Player {
             let f: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let engine: IMFMediaEngineEx = f.CreateInstance(0, &a)?.cast()?;
             trace::event("video: engine");
-            let p = Player { engine, number, frame: None, until: None }; // from here on it is shut down when something fails
+            let (orders, all) = mpsc::channel();
+            let e = Whole(engine.clone());
+            let obeys = std::thread::spawn(move || obey(e, all));
+            let p = Player { engine, number, frame: None, until: None, orders: Some(orders), obeys: Some(obeys) }; // from here on it is shut down when something fails
             p.engine.SetVolume(volume)?;
             p.engine.SetMuted(muted)?;
             p.engine.SetLoop(looped)?;
@@ -106,35 +111,17 @@ impl Player {
     pub fn ended(&self) -> bool { unsafe { self.engine.IsEnded().as_bool() } }
     pub fn time(&self) -> f64 { unsafe { self.engine.GetCurrentTime() } }
     pub fn length(&self) -> f64 { Some(unsafe { self.engine.GetDuration() }).filter(|t| t.is_finite()).unwrap_or(0.0) }
+    /// Many videos have none: wallpapers, recordings of a screen.
     pub fn has_sound(&self) -> bool { unsafe { self.engine.HasAudio().as_bool() } }
 
-    pub fn play_or_pause(&mut self) {
-        unsafe {
-            trace::event(&format!("video: play or pause, paused {} ended {} at {:.2}", self.engine.IsPaused().as_bool(), self.ended(), self.time()));
-            if self.ended() {
-                // at its end it does not count as paused, and playing something that is not paused does nothing
-                let _ = (self.engine.Pause(), self.engine.SetCurrentTime(0.0), self.engine.Play());
-            } else {
-                let _ = if self.engine.IsPaused().as_bool() { self.engine.Play() } else { self.engine.Pause() };
-            }
-        }
-    }
+    pub fn play_or_pause(&mut self) { self.order(Order::PlayOrPause) }
     /// `rough`: to the nearest frame that is quickly there, while the slider is being pulled.
-    pub fn seek(&mut self, t: f64, rough: bool) {
-        let t = t.clamp(0.0, self.length());
-        let _ = unsafe { self.engine.SetCurrentTimeEx(t, if rough { MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE } else { MF_MEDIA_ENGINE_SEEK_MODE_NORMAL }) };
-        self.look();
-    }
-    pub fn step(&mut self, forward: bool) {
-        unsafe {
-            if !self.engine.IsPaused().as_bool() { let _ = self.engine.Pause(); }
-            let _ = self.engine.FrameStep(forward);
-        }
-        self.look();
-    }
+    pub fn seek(&mut self, t: f64, rough: bool) { self.order(Order::Seek(t.clamp(0.0, self.length()), rough)); self.look() }
+    pub fn step(&mut self, forward: bool) { self.order(Order::Step(forward)); self.look() }
     fn look(&mut self) { self.until = Some(Instant::now() + Duration::from_millis(700)) }
-    pub fn sound(&self, volume: f64, muted: bool) { unsafe { let _ = (self.engine.SetVolume(volume), self.engine.SetMuted(muted)); } }
-    pub fn again(&self, looped: bool) { unsafe { let _ = self.engine.SetLoop(looped); } }
+    pub fn sound(&self, volume: f64, muted: bool) { self.order(Order::Sound(volume, muted)) }
+    pub fn again(&self, looped: bool) { self.order(Order::Again(looped)) }
+    fn order(&self, o: Order) { if let Some(to) = &self.orders { let _ = to.send(o); } }
 
     fn code(&self) -> i32 { unsafe { self.engine.GetError().map_or(0, |e| e.GetErrorCode() as i32) } }
     pub fn failed(&self) -> bool { self.code() != 0 }
@@ -148,11 +135,56 @@ impl Player {
 }
 
 impl Drop for Player {
+    /// Afterwards its file is free: it may be renamed or deleted.
     fn drop(&mut self) {
         trace::event("video closes");
-        let _ = unsafe { self.engine.Shutdown() };
+        self.orders = None;
+        if let Some(t) = self.obeys.take() { let _ = t.join(); }
         trace::event("video closed");
     }
+}
+
+/// What the player is told to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Order { PlayOrPause, Seek(f64, bool), Step(bool), Sound(f64, bool), Again(bool) }
+
+struct Whole(IMFMediaEngineEx);
+// SAFETY: as for Player.
+unsafe impl Send for Whole {}
+
+/// Gives the player its orders one after the other, from a thread of its own. In the window's thread they would do harm: the sound is kept by another
+/// part of Windows, and while that is asked, Windows gives the window its messages in the middle of the order, and throws clicks and keys away.
+fn obey(e: Whole, all: Receiver<Order>) {
+    decode::com_init();
+    let e = e.0;
+    let mut next = None;
+    while let Some(first) = next.take().or_else(|| all.recv().ok()) {
+        let o;
+        (o, next) = last(first, || all.try_recv().ok());
+        let _ = unsafe { match o {
+            Order::PlayOrPause => {
+                let (paused, ended) = (e.IsPaused().as_bool(), e.IsEnded().as_bool());
+                trace::event(&format!("video: play or pause, paused {paused} ended {ended} at {:.2}", e.GetCurrentTime()));
+                // at its end it does not count as paused, and playing something that is not paused does nothing
+                if ended { let _ = (e.Pause(), e.SetCurrentTime(0.0)); }
+                if paused || ended { e.Play() } else { e.Pause() }
+            }
+            Order::Seek(t, rough) => e.SetCurrentTimeEx(t, if rough { MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE } else { MF_MEDIA_ENGINE_SEEK_MODE_NORMAL }),
+            Order::Step(forward) => { if !e.IsPaused().as_bool() { let _ = e.Pause(); } e.FrameStep(forward) }
+            Order::Sound(volume, muted) => { let _ = e.SetVolume(volume); e.SetMuted(muted) }
+            Order::Again(looped) => e.SetLoop(looped),
+        } };
+    }
+    let _ = unsafe { e.Shutdown() };
+}
+
+/// Of what comes quickly one after the other, as from a slider, only the last counts. Also the order that was taken along and is another one.
+fn last(mut o: Order, mut more: impl FnMut() -> Option<Order>) -> (Order, Option<Order>) {
+    while let Some(n) = more() {
+        if !matches!((o, n), (Order::Sound(..), Order::Sound(..)) | (Order::Seek(_, true), Order::Seek(..))) { return (o, Some(n)) }
+        o = n;
+    }
+    (o, None)
 }
 
 /// "1:05", "2:03:04"
@@ -168,6 +200,21 @@ mod tests {
     #[test]
     fn times_are_written_as_on_a_clock() {
         assert_eq!([0.0, 9.99, 65.0, 3599.0, 7384.0, -1.0].map(clock), ["0:00", "0:09", "1:05", "59:59", "2:03:04", "0:00"]);
+    }
+
+    #[test]
+    fn only_the_last_of_many_quick_orders_counts() {
+        use Order::*;
+        let run = |all: &[Order]| {
+            let (mut rest, mut done, mut next) = (all.iter().copied(), Vec::new(), None);
+            while let Some(first) = next.take().or_else(|| rest.next()) { let o; (o, next) = last(first, || rest.next()); done.push(o) }
+            done
+        };
+        assert_eq!(run(&[Sound(0.9, false), Sound(0.5, false), Sound(0.2, false)]), [Sound(0.2, false)]);
+        // pulled along, let go, and played: each at its place, and nothing that is not a slider's is left out
+        assert_eq!(run(&[Seek(1.0, true), Seek(2.0, true), Seek(2.5, false), PlayOrPause, PlayOrPause, Sound(1.0, true), Step(true), Step(true)]),
+            [Seek(2.5, false), PlayOrPause, PlayOrPause, Sound(1.0, true), Step(true), Step(true)]);
+        assert_eq!(run(&[Seek(1.0, false), Seek(2.0, false)]).len(), 2);
     }
 
     #[test]

@@ -36,6 +36,7 @@ const TIMER_FRAME: usize = 6;
 const TIMER_OPENING: usize = 7;
 const TIMER_FIRST: usize = 8;
 const SLIDE_MS: u32 = 5000;
+const NO_SOUND: &str = "This video has no sound";
 /// The mouse rests for so long: the controls go.
 const IDLE_MS: u32 = 2000;
 
@@ -290,12 +291,16 @@ impl App {
         moves
     }
 
+    /// The video on the screen has no sound in it: then it is not the loudspeakers.
+    fn silent(&self) -> bool { self.shown.as_ref() == self.path() && self.video.as_ref().is_some_and(|v| !v.has_sound()) }
     /// Without a photo there is nothing to turn, and after the last one no next one.
     fn can(&self, what: Act) -> bool {
         match what {
             Act::Prev => self.idx > 0 || self.slides,
             Act::Next => self.idx + 1 < self.files.len() || self.slides,
             Act::Right | Act::Left | Act::Closer | Act::Farther | Act::ZoomMenu | Act::Play | Act::Save => self.pic.is_some(),
+            Act::Mute => !self.silent(),
+            Act::Update => setup::updates(),
             _ => !for_pictures(what) || self.pic.is_some() && !self.bars().video,
         }
     }
@@ -344,6 +349,13 @@ pub(crate) fn say(hwnd: isize, words: String) {
     if unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_RUN, WPARAM(0), LPARAM(ptr as isize)) }.is_err() { drop(unsafe { Box::from_raw(ptr) }) }
 }
 
+/// What is being worked on, and how far it is; nothing: it is done. From any thread.
+pub(crate) fn busy(hwnd: isize, words: String) {
+    let f: Later = Box::new(move |hwnd| { APP.with_borrow_mut(|a| a.busy = words); redraw(hwnd) });
+    let ptr = Box::into_raw(Box::new(f));
+    if unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_RUN, WPARAM(0), LPARAM(ptr as isize)) }.is_err() { drop(unsafe { Box::from_raw(ptr) }) }
+}
+
 /// The question whether this should be the program for pictures; `who` opens them now. From any thread.
 pub(crate) fn offer(hwnd: isize, who: Vec<Option<String>>) {
     let f: Later = Box::new(move |hwnd| {
@@ -364,7 +376,7 @@ fn ask_owners(hwnd: HWND, open: bool) {
 
 /// A few words over the picture, for a moment.
 fn toast(hwnd: HWND, s: impl Into<String>) {
-    let n = APP.with_borrow_mut(|a| { a.toast = s.into(); a.toast.chars().count() });
+    let n = APP.with_borrow_mut(|a| { a.toast = s.into(); trace::event(&format!("says {}", a.toast)); a.toast.chars().count() });
     unsafe { SetTimer(Some(hwnd), TIMER_TOAST, 2000 + 35 * n as u32, None); }
     redraw(hwnd);
 }
@@ -426,8 +438,7 @@ pub fn run(arg: Option<PathBuf>) {
         trace::event("window");
         // starting the graphics driver holds up the window: it comes after the first picture, or soon in any case
         if folder || moving || APP.with_borrow(|a| a.files.is_empty()) { start_graphics(hwnd) } else { SetTimer(Some(hwnd), TIMER_GRAPHICS, 250, None); }
-        setup::look_for_updates(hwnd.0 as isize);
-        setup::ask_default(hwnd.0 as isize);
+        setup::started(hwnd.0 as isize);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             if rename_key(&m) { continue }
@@ -573,7 +584,7 @@ fn played(hwnd: HWND, turn: u32, event: u32) {
         Some((a.shown.as_ref() == a.path() && a.pic.is_some(), (event == ERROR.0 as u32 || v.failed()).then(|| v.error())))
     }) else { return };
     if let Some(e) = error {
-        APP.with_borrow_mut(|a| a.video = None);
+        drop(APP.with_borrow_mut(|a| a.video.take()));
         return unplayable(hwnd, e);
     }
     if !shown {
@@ -823,7 +834,7 @@ fn paint(hwnd: HWND) {
     }
     if lost {
         // the graphics driver was reset or updated: begin again with a new device
-        APP.with_borrow_mut(|a| (a.surface, a.pic, a.shown, a.video) = (None, None, None, None));
+        drop(APP.with_borrow_mut(|a| { (a.surface, a.pic, a.shown) = (None, None, None); a.video.take() }));
         gpu::forget();
         loader::reset();
         thumbs::forget(None);
@@ -904,6 +915,7 @@ fn act(hwnd: HWND, what: Act) {
     if path.as_ref().is_some_and(|p| video::is_video(p)) && for_pictures(what) { return toast(hwnd, "That is for pictures, not for videos") }
     match what {
         Act::Play => { on_video(|v| v.play_or_pause()); redraw(hwnd) }
+        Act::Mute if APP.with_borrow(App::silent) => toast(hwnd, NO_SOUND),
         Act::Mute => { let (v, m) = APP.with_borrow(|a| (a.volume, a.muted)); if m && v == 0.0 { sound(hwnd, 0.5, false) } else { sound(hwnd, v, !m) } remember() }
         Act::Loop => { APP.with_borrow_mut(|a| { a.looped = !a.looped; if let Some(v) = &a.video { v.again(a.looped && !a.slides) } }); remember(); redraw(hwnd) }
         Act::Close if APP.with_borrow(|a| a.lines.is_some()) => change(&|a| a.lines = None),
@@ -944,6 +956,7 @@ fn act(hwnd: HWND, what: Act) {
         Act::Default => ask_owners(hwnd, true),
         Act::Settings => work(hwnd, setup::choose_default, |_, ()| {}),
         Act::NotNow => change(&|a| a.offer = false),
+        Act::Update => update(hwnd),
         Act::Help => if let Some((_, at)) = APP.with_borrow(|a| a.help.clone()) { unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide(at).as_ptr()), None, None, SW_SHOWNORMAL) }; },
         Act::Edit => {
             if !path.as_ref().is_some_and(|p| tools::editable(p)) { return toast(hwnd, "Animations cannot be edited here") }
@@ -982,6 +995,23 @@ fn act(hwnd: HWND, what: Act) {
             }
         }
     }
+}
+
+/// Looks for a new version because the user wants to know. By itself the program does so after its window was closed.
+fn update(hwnd: HWND) {
+    let h = hwnd.0 as isize;
+    busy(h, "Looking for a new version…".into());
+    work(hwnd, move || setup::look(&move |p| { busy(h, format!("Fetching the new version… {p} %")); true }), move |hwnd, r| {
+        busy(h, String::new());
+        match r {
+            Ok(Some(_)) => ask(hwnd, "The new version is ready", "It is put in place when this window is closed. Shall it be closed now, and opened again with the same picture?", "Restart", "Later", |hwnd| {
+                let p = APP.with_borrow(|a| a.path().cloned());
+                if setup::restart(p.as_deref()) { unsafe { let _ = DestroyWindow(hwnd); } } else { toast(hwnd, "Close the other windows first") }
+            }),
+            Ok(None) => toast(hwnd, format!("{APP_NAME} {} is the newest version", env!("CARGO_PKG_VERSION"))),
+            Err(e) => toast(hwnd, e),
+        }
+    });
 }
 
 /// What cannot be done with a video.
@@ -1558,6 +1588,7 @@ fn slide(hwnd: HWND, id: Id, x: f64) {
         let s = a.bars().scale;
         let Some(r) = a.things().into_iter().find(|i| i.0 == id).map(|i| draw::way(id, i.1, s)) else { return };
         let t = ((x - r.x - 8.0 * s) / (r.w - 16.0 * s)).clamp(0.0, 1.0);
+        if id == Id::Volume && a.silent() { return }
         match (id, &mut a.edit) {
             (Id::Seek, _) => { a.pulled = Some(t); if let Some(v) = &mut a.video { v.seek(t * v.length(), true) } }
             (Id::Volume, _) => { (a.volume, a.muted) = (t, false); if let Some(v) = &a.video { v.sound(t, false) } }
@@ -2007,6 +2038,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if APP.with_borrow(|a| a.video.is_some()) && let Some(k) = video_key(wp.0 as u16, down(VK_CONTROL), down(VK_SHIFT) || down(VK_MENU)) {
                     match k {
                         Play::Do(what) => if lp.0 & 1 << 30 == 0 { act(hwnd, what) },
+                        Play::Louder(_) if APP.with_borrow(App::silent) => toast(hwnd, NO_SOUND),
                         Play::Louder(by) => { let v = APP.with_borrow(|a| if a.muted { 0.0 } else { a.volume }); sound(hwnd, v + by, false); remember(); toast(hwnd, format!("Volume {:.0} %", APP.with_borrow(|a| a.volume) * 100.0)) }
                         Play::Seek(by) => on_video(|v| v.seek(v.time() + by, false)),
                         Play::Step(forward) => on_video(|v| v.step(forward)),
